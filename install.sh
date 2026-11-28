@@ -15,7 +15,7 @@ set -u
 #   主版本 不兼容变更（配置文件路径、CLI 参数语义、菜单编号调整）
 #   次版本 新增功能（新调优预设、新 CLI 参数、新检查项）
 #   修订号 缺陷修复、文案与显示修正
-BBR_SCRIPT_VERSION="2.1.0"
+BBR_SCRIPT_VERSION="2.2.0"
 
 # 核心路径与仓库常量（提前定义，供 self_update 与早期参数解析复用）
 QUICK_COMMAND_PATH="/usr/local/bin/bbr"
@@ -205,6 +205,8 @@ SYSCTL_CONF="/etc/sysctl.d/99-z-bbr-v3-pro.conf"
 OLD_SYSCTL_CONF="/etc/sysctl.d/99-bbr-v3-pro.conf"
 LEGACY_SYSCTL_CONF="/etc/sysctl.conf"
 MODULES_CONF="/etc/modules-load.d/bbr-v3-pro-qdisc.conf"
+CONNTRACK_MODULES_CONF="/etc/modules-load.d/bbr-v3-pro-conntrack.conf"
+CONNTRACK_PROC_DIR="${CONNTRACK_PROC_DIR:-/proc/sys/net/netfilter}"
 SECURITY_MODPROBE_CONF="/etc/modprobe.d/99-bbr-v3-pro-security.conf"
 IPV6_SYSCTL_CONF="/etc/sysctl.d/99-bbr-v3-pro-ipv6.conf"
 IPV6_BACKUP_STATE="/var/lib/bbr-v3-pro/ipv6-before-disable"
@@ -501,9 +503,22 @@ get_safe_memory_limits() {
         TARGET_SOCKET_BYTES=$default_cap
     fi
 
-    # 按内存分档的网卡接收队列：小机器 4096 足够，大机器才需要 10000
+    # 按内存分档的网卡接收队列、TCP 半连接队列与 conntrack 上限
     TARGET_BACKLOG=4096
     (( MEM_TOTAL_MB >= 1024 )) && TARGET_BACKLOG=10000
+
+    TARGET_SYN_BACKLOG=4096
+    TARGET_CONNTRACK_MAX=65536
+    if (( mem_kb < 600000 )); then
+        TARGET_SYN_BACKLOG=2048
+        TARGET_CONNTRACK_MAX=32768
+    elif (( mem_kb > 4000000 )); then
+        TARGET_SYN_BACKLOG=8192
+        TARGET_CONNTRACK_MAX=262144
+    elif (( mem_kb > 1500000 )); then
+        TARGET_SYN_BACKLOG=8192
+        TARGET_CONNTRACK_MAX=131072
+    fi
 }
 
 # ==============================================================================
@@ -565,7 +580,7 @@ neutralize_sysctl_conf_conflicts() {
 
     (( ${#target_files[@]} == 0 )) && return 0
 
-    local keys_regex='net\.core\.default_qdisc|net\.ipv4\.tcp_congestion_control|net\.core\.rmem_max|net\.core\.wmem_max|net\.core\.netdev_max_backlog|net\.core\.somaxconn|net\.ipv4\.tcp_rmem|net\.ipv4\.tcp_wmem|net\.ipv4\.tcp_mem|net\.ipv4\.tcp_limit_output_bytes|net\.ipv4\.tcp_slow_start_after_idle|net\.ipv4\.tcp_window_scaling|net\.ipv4\.tcp_mtu_probing|net\.ipv4\.tcp_notsent_lowat'
+    local keys_regex='net\.core\.default_qdisc|net\.ipv4\.tcp_congestion_control|net\.core\.rmem_max|net\.core\.wmem_max|net\.core\.netdev_max_backlog|net\.core\.somaxconn|net\.ipv4\.tcp_max_syn_backlog|net\.ipv4\.tcp_rmem|net\.ipv4\.tcp_wmem|net\.ipv4\.tcp_mem|net\.ipv4\.tcp_limit_output_bytes|net\.ipv4\.tcp_slow_start_after_idle|net\.ipv4\.tcp_window_scaling|net\.ipv4\.tcp_mtu_probing|net\.ipv4\.tcp_notsent_lowat|net\.netfilter\.nf_conntrack_max|net\.netfilter\.nf_conntrack_tcp_timeout_time_wait|net\.netfilter\.nf_conntrack_tcp_timeout_syn_recv|net\.netfilter\.nf_conntrack_udp_timeout|net\.netfilter\.nf_conntrack_udp_timeout_stream'
 
     local target_file found=0
     for target_file in "${target_files[@]}"; do
@@ -704,7 +719,74 @@ apply_safe_somaxconn() {
     sysctl_apply_verify net.core.somaxconn 4096
 }
 
-# 生成 "net.core.somaxconn / net.ipv4.tcp_mem" 这两行持久化内容。
+# tcp_max_syn_backlog 是 TCP 半连接 (SYN) 队列上限；小内存机器默认往往仅 128，
+# 遇高并发短连接或测速探针极易丢包。同样遵循只升不降原则。
+apply_safe_syn_backlog() {
+    local cur target="${TARGET_SYN_BACKLOG:-4096}"
+    SKIP_SYN_BACKLOG=0
+    cur="$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 128)"
+    if [[ "$cur" =~ ^[0-9]+$ ]] && (( cur >= target )); then
+        log_info "net.ipv4.tcp_max_syn_backlog 当前为 ${cur}，已不低于 ${target}，保持不变（也不会写入配置文件）。"
+        SKIP_SYN_BACKLOG=1
+        return 0
+    fi
+    sysctl_apply_verify net.ipv4.tcp_max_syn_backlog "$target"
+}
+
+# 条件式 conntrack 调优：仅当内核已加载/激活 nf_conntrack（如启用了 NAT、
+# UFW、Docker 或 Hy2 端口跳跃）时才扩容连接追踪表并收紧超时；
+# 纯直连未加载该模块时不强行加载，保持零额外内核开销。
+apply_safe_conntrack() {
+    local cur_ct target_ct="${TARGET_CONNTRACK_MAX:-65536}"
+    CONNTRACK_ACTIVE=0
+    SKIP_CONNTRACK_MAX=0
+    CONNTRACK_TIMEOUT_LINES=""
+
+    if [[ ! -r "${CONNTRACK_PROC_DIR}/nf_conntrack_max" ]] \
+        && ! sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
+        log_info "未检测到 nf_conntrack（当前未启用 NAT/连接追踪），已跳过连接表调优（保持零额外开销）。"
+        $SUDO rm -f "$CONNTRACK_MODULES_CONF"
+        return 0
+    fi
+
+    CONNTRACK_ACTIVE=1
+    cur_ct="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || cat "${CONNTRACK_PROC_DIR}/nf_conntrack_max" 2>/dev/null || echo 0)"
+    if [[ "$cur_ct" =~ ^[0-9]+$ ]] && (( cur_ct >= target_ct )); then
+        log_info "net.netfilter.nf_conntrack_max 当前为 ${cur_ct}，已不低于 ${target_ct}，保持不变（也不会写入配置文件）。"
+        SKIP_CONNTRACK_MAX=1
+    else
+        sysctl_apply_verify net.netfilter.nf_conntrack_max "$target_ct"
+    fi
+
+    # 收紧残留半开/TIME_WAIT/旧端口跳跃 UDP 超时，加快释放槽位
+    local pair key val
+    for pair in \
+        "net.netfilter.nf_conntrack_tcp_timeout_time_wait=30" \
+        "net.netfilter.nf_conntrack_tcp_timeout_syn_recv=20" \
+        "net.netfilter.nf_conntrack_udp_timeout=30" \
+        "net.netfilter.nf_conntrack_udp_timeout_stream=60"; do
+        key="${pair%%=*}"
+        val="${pair#*=}"
+        if sysctl -n "$key" >/dev/null 2>&1; then
+            if sysctl_apply_verify "$key" "$val"; then
+                if [[ -n "$CONNTRACK_TIMEOUT_LINES" ]]; then
+                    CONNTRACK_TIMEOUT_LINES+=$'\n'
+                fi
+                CONNTRACK_TIMEOUT_LINES+="${key} = ${val}"
+            fi
+        fi
+    done
+
+    # 若 nf_conntrack 以模块编译，则声明开机加载，防止重启后 sysctl 早于 iptables 执行而忽略调优
+    if modinfo nf_conntrack >/dev/null 2>&1 || lsmod 2>/dev/null | grep -q '^nf_conntrack\b'; then
+        echo "nf_conntrack" | $SUDO tee "$CONNTRACK_MODULES_CONF" >/dev/null
+    else
+        $SUDO rm -f "$CONNTRACK_MODULES_CONF"
+    fi
+    return 0
+}
+
+# 生成受保护的持久化条目（somaxconn / tcp_max_syn_backlog / tcp_mem / conntrack）。
 # 被跳过时输出提示注释而不是写死数值，保证"重启后不会比现在更差"。
 emit_guarded_tune_lines() {
     if (( ${SKIP_SOMAXCONN:-0} )); then
@@ -712,10 +794,25 @@ emit_guarded_tune_lines() {
     else
         echo "net.core.somaxconn = 4096"
     fi
+    if (( ${SKIP_SYN_BACKLOG:-0} )); then
+        echo "# net.ipv4.tcp_max_syn_backlog 保持不变（系统当前值已不低于 ${TARGET_SYN_BACKLOG:-4096}，本次未改动）"
+    else
+        echo "net.ipv4.tcp_max_syn_backlog = ${TARGET_SYN_BACKLOG:-4096}"
+    fi
     if (( ${SKIP_TCP_MEM:-0} )); then
         echo "# net.ipv4.tcp_mem 保持不变（物理内存偏小，本次未改动）"
     else
         echo "net.ipv4.tcp_mem = $TCP_MEM_MIN $TCP_MEM_PRESSURE $TCP_MEM_MAX"
+    fi
+    if (( ${CONNTRACK_ACTIVE:-0} )); then
+        if (( ${SKIP_CONNTRACK_MAX:-0} )); then
+            echo "# net.netfilter.nf_conntrack_max 保持不变（系统当前值已不低于 ${TARGET_CONNTRACK_MAX:-65536}，本次未改动）"
+        else
+            echo "net.netfilter.nf_conntrack_max = ${TARGET_CONNTRACK_MAX:-65536}"
+        fi
+        if [[ -n "${CONNTRACK_TIMEOUT_LINES:-}" ]]; then
+            printf '%s\n' "$CONNTRACK_TIMEOUT_LINES"
+        fi
     fi
 }
 
@@ -891,6 +988,16 @@ EOF
     sysctl_reset_counters
 }
 
+# 复位调优保护标记，避免多次调用预设间残留跳过状态
+reset_tune_guard_flags() {
+    SKIP_SOMAXCONN=0
+    SKIP_SYN_BACKLOG=0
+    SKIP_TCP_MEM=0
+    CONNTRACK_ACTIVE=0
+    SKIP_CONNTRACK_MAX=0
+    CONNTRACK_TIMEOUT_LINES=""
+}
+
 # ==============================================================================
 #  方案 4: 静态预设优化 (AI 网关 / 跨洋大带宽 / TCP+UDP 复合)
 # ==============================================================================
@@ -906,16 +1013,16 @@ apply_ai_gateway_tuning() {
     apply_bbr_and_qdisc "$algo" "$qdisc" 1
 
     # 1. 运行时立即应用（算法参数已由 apply_bbr_and_qdisc 写入并校验）
-    # 复位跳过标记：这两个是全局变量，且 apply_safe_* 是否跳过取决于系统现状
-    SKIP_SOMAXCONN=0
-    SKIP_TCP_MEM=0
+    reset_tune_guard_flags
     sysctl_apply_verify net.core.rmem_max "$TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.core.wmem_max "$TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
     apply_safe_somaxconn
+    apply_safe_syn_backlog
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 87380 $TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 65536 $TARGET_SOCKET_BYTES"
     apply_safe_tcp_mem
+    apply_safe_conntrack
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
@@ -1020,15 +1127,16 @@ apply_smart_bandwidth_tuning() {
     # 算法归 qdisc 段，本函数只负责 tune 段（defer_finalize=1 避免重复 sysctl --system）
     apply_bbr_and_qdisc "$algo" "$qdisc" 1
 
-    SKIP_SOMAXCONN=0
-    SKIP_TCP_MEM=0
+    reset_tune_guard_flags
     sysctl_apply_verify net.core.rmem_max "$calculated_buffer"
     sysctl_apply_verify net.core.wmem_max "$calculated_buffer"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
     apply_safe_somaxconn
+    apply_safe_syn_backlog
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 87380 $calculated_buffer"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 65536 $calculated_buffer"
     apply_safe_tcp_mem
+    apply_safe_conntrack
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
@@ -1079,15 +1187,16 @@ apply_apac_tuning() {
     apply_bbr_and_qdisc "$algo" "$qdisc" 1
 
     # 1. 运行时立即应用并回读校验
-    SKIP_SOMAXCONN=0
-    SKIP_TCP_MEM=0
+    reset_tune_guard_flags
     sysctl_apply_verify net.core.rmem_max "$apac_buffer"
     sysctl_apply_verify net.core.wmem_max "$apac_buffer"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
     apply_safe_somaxconn
+    apply_safe_syn_backlog
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 131072 $apac_buffer"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 16384 $apac_buffer"
     apply_safe_tcp_mem
+    apply_safe_conntrack
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
@@ -1120,7 +1229,7 @@ EOF
 # ==============================================================================
 clear_network_tuning() {
     log_info "正在清空所有自定义网络优化持久化配置..."
-    $SUDO rm -f "$SYSCTL_CONF" "${OLD_SYSCTL_CONF:-}" "$MODULES_CONF"
+    $SUDO rm -f "$SYSCTL_CONF" "${OLD_SYSCTL_CONF:-}" "$MODULES_CONF" "${CONNTRACK_MODULES_CONF:-}"
 
     # 还原曾被 bbr-v3-pro 自动注释归档的旧条目
     local f
@@ -1140,19 +1249,25 @@ clear_network_tuning() {
     echo -e "${BOLD}以下运行态参数仍然生效（重启后才会恢复内核默认）：${PLAIN}"
     for key in net.core.default_qdisc net.ipv4.tcp_congestion_control \
                net.core.rmem_max net.core.wmem_max net.core.netdev_max_backlog \
-               net.core.somaxconn net.ipv4.tcp_rmem net.ipv4.tcp_wmem \
+               net.core.somaxconn net.ipv4.tcp_max_syn_backlog \
+               net.ipv4.tcp_rmem net.ipv4.tcp_wmem \
                net.ipv4.tcp_mem \
                net.ipv4.tcp_limit_output_bytes net.ipv4.tcp_slow_start_after_idle \
                net.ipv4.tcp_notsent_lowat net.ipv4.tcp_window_scaling \
-               net.ipv4.tcp_mtu_probing; do
+               net.ipv4.tcp_mtu_probing \
+               net.netfilter.nf_conntrack_max \
+               net.netfilter.nf_conntrack_tcp_timeout_time_wait \
+               net.netfilter.nf_conntrack_tcp_timeout_syn_recv \
+               net.netfilter.nf_conntrack_udp_timeout \
+               net.netfilter.nf_conntrack_udp_timeout_stream; do
         cur="$(sysctl -n "$key" 2>/dev/null || true)"
         [[ -n "$cur" ]] && printf '    %-38s = %s\n' "$key" "$cur"
     done
 
-    if [[ ! -f "$SYSCTL_CONF" && ! -f "$MODULES_CONF" ]]; then
+    if [[ ! -f "$SYSCTL_CONF" && ! -f "$MODULES_CONF" && ! -f "${CONNTRACK_MODULES_CONF:-}" ]]; then
         log_success "已彻底清空持久化配置并重载系统默认参数。"
     else
-        log_error "部分配置文件未能删除，请手工检查 $SYSCTL_CONF / $MODULES_CONF"
+        log_error "部分配置文件未能删除，请手工检查 $SYSCTL_CONF / $MODULES_CONF / ${CONNTRACK_MODULES_CONF:-}"
         return 1
     fi
     log_warn "以上运行态参数将保持到重启；重启后系统按发行版默认值运行。"
@@ -1297,6 +1412,23 @@ get_network_metrics() {
         METRIC_MEM_DISPLAY="${mem_total} MB (系统默认)"
     fi
 
+    local ct_max ct_cnt ct_pct
+    ct_max="$(cat "${CONNTRACK_PROC_DIR}/nf_conntrack_max" 2>/dev/null || sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || true)"
+    ct_cnt="$(cat "${CONNTRACK_PROC_DIR}/nf_conntrack_count" 2>/dev/null || sysctl -n net.netfilter.nf_conntrack_count 2>/dev/null || echo 0)"
+    if [[ "$ct_max" =~ ^[0-9]+$ ]] && (( ct_max > 0 )); then
+        [[ "$ct_cnt" =~ ^[0-9]+$ ]] || ct_cnt=0
+        ct_pct=$(( ct_cnt * 100 / ct_max ))
+        if (( ct_max < 32768 )); then
+            METRIC_CONNTRACK_DISPLAY="${YELLOW}${ct_cnt} / ${ct_max} (${ct_pct}%, 上限偏低，高并发 NAT/Hy2 易满表丢包)${PLAIN}"
+        elif (( ct_pct >= 75 )); then
+            METRIC_CONNTRACK_DISPLAY="${RED}${ct_cnt} / ${ct_max} (${ct_pct}%, 连接表接近饱和)${PLAIN}"
+        else
+            METRIC_CONNTRACK_DISPLAY="${GREEN}${ct_cnt} / ${ct_max} (${ct_pct}%)${PLAIN}"
+        fi
+    else
+        METRIC_CONNTRACK_DISPLAY="${GREEN}未激活 (纯直连无额外开销)${PLAIN}"
+    fi
+
     if security_mitigation_status; then
         METRIC_SECURITY_DISPLAY="${GREEN}已启用 (esp4/esp6/rxrpc/algif_aead 黑名单)${PLAIN}"
     else
@@ -1306,6 +1438,8 @@ get_network_metrics() {
 
 check_bbr_status() {
     get_network_metrics
+    local syn_cur
+    syn_cur="$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 未知)"
     echo -e "\n${BOLD}==================== BBR 状态与系统体检 ====================${PLAIN}"
     echo -e "脚本版本       : ${GREEN}$BBR_SCRIPT_VERSION${PLAIN}"
     echo -e "系统内核版本   : ${GREEN}$METRIC_KERNEL${PLAIN}"
@@ -1313,6 +1447,8 @@ check_bbr_status() {
     echo -e "UDP 套接字缓冲 : ${GREEN}$METRIC_UDP_BUFFER${PLAIN}"
     echo -e "队列管理算法   : ${GREEN}$METRIC_QDISC${PLAIN}"
     echo -e "物理内存状态   : ${GREEN}$METRIC_MEM_DISPLAY${PLAIN}"
+    echo -e "SYN 半连接队列 : ${GREEN}${syn_cur}${PLAIN}"
+    echo -e "连接追踪状态   : ${METRIC_CONNTRACK_DISPLAY}"
 
     if [ -f "$SYSCTL_CONF" ]; then
         echo -e "持久化优化配置 : ${GREEN}已加载 ($SYSCTL_CONF)${PLAIN}"
@@ -2051,6 +2187,7 @@ show_menu() {
         echo -e " UDP 套接字缓冲: ${GREEN}${METRIC_UDP_BUFFER}${PLAIN}"
         echo -e " 队列调度算法: ${GREEN}${METRIC_QDISC}${PLAIN}"
         echo -e " 物理内存状态: ${GREEN}${METRIC_MEM_DISPLAY}${PLAIN}"
+        echo -e " 连接追踪状态: ${METRIC_CONNTRACK_DISPLAY}"
         echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${PLAIN}"
         echo -e "  ${BOLD}1.${PLAIN} 查看系统网络栈与内核状态 (含 BBRv3 检测)"
         echo -e "  ${BOLD}2.${PLAIN} 安装 / 更新 BBRv3 内核 (自建 / 个人 Release)"

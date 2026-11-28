@@ -319,4 +319,106 @@ EOF
     assert res.returncode == 0, f"neutralize_sysctl_conf_conflicts test failed (code {res.returncode}): {res.stderr}"
 
 
+def test_r4_t2_syn_backlog_and_conntrack_helpers(install_script_content: str):
+    """Tier 2: Verify apply_safe_syn_backlog, apply_safe_conntrack, and emit_guarded_tune_lines handle active/inactive and no-downgrade."""
+    helpers = (
+        install_script_content.split("apply_safe_tcp_mem()")[1].split("load_qdisc_module()")[0]
+    )
+    func_block = "apply_safe_tcp_mem()" + helpers
+
+    test_snippet = f"""
+    set -u
+    SUDO=""
+    log_info() {{ :; }}
+    log_warn() {{ :; }}
+    sysctl_apply_verify() {{
+        echo "APPLY:$1=$2" >> "$LOG_FILE"
+        return 0
+    }}
+    modinfo() {{ return 1; }}
+    lsmod() {{ return 0; }}
+    {func_block}
+
+    TMP_DIR=$(mktemp -d)
+    LOG_FILE="$TMP_DIR/apply.log"
+    CONNTRACK_MODULES_CONF="$TMP_DIR/ct.conf"
+    CONNTRACK_PROC_DIR="$TMP_DIR/noproc"
+    TARGET_SYN_BACKLOG=4096
+    TARGET_CONNTRACK_MAX=65536
+    TCP_MEM_MIN=100; TCP_MEM_PRESSURE=200; TCP_MEM_MAX=300
+    SKIP_SOMAXCONN=0; SKIP_TCP_MEM=0
+
+    # Case 1: Inactive conntrack & low syn_backlog (128)
+    sysctl() {{
+        if [[ "${{1:-}}" == "-n" ]]; then
+            case "${{2:-}}" in
+                net.ipv4.tcp_max_syn_backlog) echo "128" ;;
+                *) return 1 ;;
+            esac
+        fi
+    }}
+    apply_safe_syn_backlog
+    apply_safe_conntrack
+    [[ "$SKIP_SYN_BACKLOG" -eq 0 ]] || exit 1
+    [[ "$CONNTRACK_ACTIVE" -eq 0 ]] || exit 2
+    [[ ! -e "$CONNTRACK_MODULES_CONF" ]] || exit 3
+    grep -q 'APPLY:net.ipv4.tcp_max_syn_backlog=4096' "$LOG_FILE" || exit 4
+    ! grep -q 'nf_conntrack_max' "$LOG_FILE" || exit 5
+
+    out1=$(emit_guarded_tune_lines)
+    echo "$out1" | grep -q '^net.ipv4.tcp_max_syn_backlog = 4096$' || exit 6
+    ! echo "$out1" | grep -q 'nf_conntrack_max' || exit 7
+
+    # Case 2: Active conntrack with small nf_conntrack_max (6144) & already-high syn_backlog (8192)
+    : > "$LOG_FILE"
+    mkdir -p "$TMP_DIR/proc"
+    echo "6144" > "$TMP_DIR/proc/nf_conntrack_max"
+    CONNTRACK_PROC_DIR="$TMP_DIR/proc"
+    sysctl() {{
+        if [[ "${{1:-}}" == "-n" ]]; then
+            case "${{2:-}}" in
+                net.ipv4.tcp_max_syn_backlog) echo "8192" ;;
+                net.netfilter.nf_conntrack_max) echo "6144" ;;
+                net.netfilter.nf_conntrack_tcp_timeout_time_wait) echo "120" ;;
+                net.netfilter.nf_conntrack_udp_timeout_stream) echo "120" ;;
+                *) return 1 ;;
+            esac
+        fi
+    }}
+    apply_safe_syn_backlog
+    apply_safe_conntrack
+    [[ "$SKIP_SYN_BACKLOG" -eq 1 ]] || exit 8
+    [[ "$CONNTRACK_ACTIVE" -eq 1 ]] || exit 9
+    [[ "$SKIP_CONNTRACK_MAX" -eq 0 ]] || exit 10
+    grep -q 'APPLY:net.netfilter.nf_conntrack_max=65536' "$LOG_FILE" || exit 11
+    grep -q 'APPLY:net.netfilter.nf_conntrack_udp_timeout_stream=60' "$LOG_FILE" || exit 12
+
+    out2=$(emit_guarded_tune_lines)
+    echo "$out2" | grep -q '^# net.ipv4.tcp_max_syn_backlog 保持不变' || exit 13
+    echo "$out2" | grep -q '^net.netfilter.nf_conntrack_max = 65536$' || exit 14
+    echo "$out2" | grep -q '^net.netfilter.nf_conntrack_udp_timeout_stream = 60$' || exit 15
+
+    # Case 3: Active conntrack already >= target (131072) -> no downgrade
+    : > "$LOG_FILE"
+    echo "131072" > "$TMP_DIR/proc/nf_conntrack_max"
+    sysctl() {{
+        if [[ "${{1:-}}" == "-n" ]]; then
+            case "${{2:-}}" in
+                net.netfilter.nf_conntrack_max) echo "131072" ;;
+                *) return 1 ;;
+            esac
+        fi
+    }}
+    apply_safe_conntrack
+    [[ "$SKIP_CONNTRACK_MAX" -eq 1 ]] || exit 16
+    ! grep -q 'APPLY:net.netfilter.nf_conntrack_max' "$LOG_FILE" || exit 17
+    out3=$(emit_guarded_tune_lines)
+    echo "$out3" | grep -q '^# net.netfilter.nf_conntrack_max 保持不变' || exit 18
+
+    rm -rf "$TMP_DIR"
+    """
+    res = run_bash_cmd(test_snippet)
+    assert res.returncode == 0, f"syn_backlog/conntrack helper test failed (code {res.returncode}): {res.stderr}"
+
+
 

@@ -314,26 +314,32 @@ net.core.netdev_max_backlog = <按内存分档：4096 或 10000>
 net.ipv4.tcp_rmem = 4096 87380 <按内存分档计算>
 net.ipv4.tcp_wmem = 4096 65536 <按内存分档计算>
 net.ipv4.tcp_mem = <按物理内存 10% / 25% / 40% 计算页面数>
+net.ipv4.tcp_max_syn_backlog = <按内存分档：2048 / 4096 / 8192>
 net.ipv4.tcp_limit_output_bytes = 4194304
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 16384
+
+# 连接追踪保护（仅当系统已启用 nf_conntrack / NAT / Hy2 跳跃时自动按需生效）
+net.netfilter.nf_conntrack_max = <按内存分档：32768 / 65536 / 131072 / 262144>
 ```
 
 ### 内存自适应分档
 
-| 物理内存 | 单 Socket 缓冲区上限 | 网卡接收队列 |
-|---|---|---|
-| < 600 MB | 8 MB | 4096 |
-| 600 MB ~ 1.5 GB | 16 MB | 4096 |
-| > 1.5 GB | 32 MB | 10000 |
+| 物理内存 | 单 Socket 缓冲区上限 | 网卡接收队列 | SYN 半连接队列 | `nf_conntrack_max`（启用 NAT 时） |
+|---|---|---|---|---|
+| < 600 MB | 8 MB | 4096 | 2048 | 32768 |
+| 600 MB ~ 1.5 GB | 16 MB | 4096 | 4096 | 65536 |
+| 1.5 GB ~ 4 GB | 32 MB | 10000 | 8192 | 131072 |
+| > 4 GB | 32 MB | 10000 | 8192 | 262144 |
 
-### 三重硬保护
+### 四重硬保护
 
 1. 单 Socket 上限受 `物理内存 × 15%` 硬顶约束；
 2. 物理内存 < 256 MB 时跳过 `tcp_mem` 压缩，避免误缩正常连接；
-3. `net.core.somaxconn` 只升不降（当前值已 ≥ 4096 时完全保持不动）。
+3. `net.core.somaxconn`、`tcp_max_syn_backlog` 与 `nf_conntrack_max` 均遵循**只升不降**原则；
+4. 仅在系统已激活 `nf_conntrack`（如开启 NAT 转发、UFW 或 Hy2 端口跳跃）时才扩容连接追踪表并收紧超时，纯直连主机不强行加载该模块。
 
 ---
 
@@ -623,7 +629,7 @@ bbr-v3-pro/
 ├── arm64.config                      # ARM64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── x86-64.config                     # x86_64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── cve_2026_31431_detector.py        # 运行态 CVE 检测脚本 (防主动装载 / 支持 --json)
-├── install.sh                        # 核心管理脚本 (v2.1.0)
+├── install.sh                        # 核心管理脚本 (v2.2.0)
 ├── LICENSE                       # MIT 开源协议
 └── README.md                     # 完整技术手册与使用指南
 ```
