@@ -3,9 +3,9 @@
 Linux 服务器网络调优与 BBRv3 主线内核自动化管理系统。一条命令装好 BBRv3 内核并完成 TCP/UDP 双栈调优，附带面向小内存 VPS 的防 OOM 内存钳位。
 
 - 支持 Debian 12+ / Ubuntu 22.04+ / Ubuntu 24.04+，x86_64 与 arm64
-- 虚拟化兼容 KVM（VirtIO）、Hyper-V / Azure（VMBus）、Xen、VMware 与裸金属
-- 针对云服务器精简内核：剥离桌面重型 GPU、声卡、摄像头、蓝牙、WiFi 等冗余驱动，完整保留 `linux-headers` 内 `.config` 以兼容 DKMS
-- 全链路防变砖保护：DKMS 兼容性预检、云虚拟化配置门禁、GRUB 引导状态备份、Hyper-V `initramfs` 模块核验与失败自动回滚
+- 虚拟化兼容 KVM（VirtIO）、Hyper-V / Azure（VMBus）、Xen 与 VMware 全虚拟化 VPS（OpenVZ / LXC 容器型 VPS 自动拦截换核）
+- 针对云服务器精简内核：剥离桌面重型 GPU、声卡、摄像头、蓝牙、WiFi 等冗余驱动，内置 WireGuard 模块（`CONFIG_WIREGUARD=m`，无需 DKMS），并完整保留 `linux-headers` 内 `.config`
+- 全链路防变砖保护：容器型 VPS 拦截、UEFI Secure Boot 与 `/boot` 空间预检、云虚拟化配置门禁、GRUB 引导状态备份、Hyper-V `initramfs` 模块核验与失败安全回滚
 - 交互菜单与命令行参数双模式，可对接 Ansible / cloud-init 批量下发
 - 无广告、无推广外链、无 Emoji
 
@@ -78,7 +78,7 @@ sudo bash /tmp/bbr.sh --status
 |---|---|
 | 系统 | Debian 12+ / Ubuntu 22.04+ / Ubuntu 24.04+ |
 | 架构 | x86_64 / aarch64 (ARM64) |
-| 虚拟化 | KVM（VirtIO）、Hyper-V / Azure（VMBus）、Xen、VMware |
+| 虚拟化 | KVM（VirtIO）、Hyper-V / Azure（VMBus）、Xen、VMware 全虚拟化 VPS（OpenVZ / LXC 容器型 VPS 共享宿主内核，不支持换核） |
 | 权限 | root，或具有免密 sudo 权限的用户 |
 | 包管理 | `apt` |
 | 引导 | GRUB（用于内核切换与回滚） |
@@ -95,7 +95,8 @@ sudo bash /tmp/bbr.sh --status
 
 ```text
 ==================== BBR 状态与系统体检 ====================
-脚本版本       : 2.1.0
+脚本版本       : 2.3.0
+虚拟化类型     : kvm
 系统内核版本   : 6.1.0-50-amd64
 TCP 拥塞控制   : cubic
 UDP 套接字缓冲 : 8192 KB (系统默认)
@@ -151,6 +152,7 @@ UDP 套接字缓冲 : 16 MB (AI/Hy2 专属大水管)
 | 看状态与体检 | `--status` |
 | 装 / 升级最新 BBRv3 内核 | `--install-kernel` |
 | 安装指定版本 BBRv3 内核 | `--install-kernel=<ver>`（如 `--install-kernel=7.3.1`） |
+| 放行无校验和 / Secure Boot 风险安装 | `--allow-unverified` / `--allow-secure-boot`（仅特殊场景显式使用） |
 | 只启用 BBR，不动缓冲区 | `--apply-bbr` |
 | 综合调优（推荐） | `--tune=ai-gateway` |
 | 按实测带宽延迟精算 | `--tune=smart [--bw=500 --rtt=180]` |
@@ -171,30 +173,31 @@ UDP 套接字缓冲 : 16 MB (AI/Hy2 专属大水管)
 
 ## 交互菜单
 
-输入 `bbr` 打开主菜单，共 14 项，输入编号执行：
+输入 `bbr` 打开主菜单，共 15 项，输入编号执行（打开菜单不会静默修改 `/etc/modprobe.d` 黑名单）：
 
 | 编号 | 功能 | 说明 |
 |---|---|---|
-| 1 | 查看系统网络栈与内核状态 | 含 BBRv3 强校验、内存防 OOM 状态与安全缓解看板 |
+| 1 | 查看系统网络栈与内核状态 | 含虚拟化类型、BBRv3 强校验、内存防 OOM 状态与安全缓解看板 |
 | 2 | 安装 / 更新 BBRv3 内核 | 自动拉取适配系统的最新内核，装完需重启 |
 | 3 | 启用 BBR + FQ | 只调算法与基础队列，不动缓冲区 |
 | 4 | 启用 BBR + CAKE | 抗晚高峰拥堵与 ACK 抖动 |
 | 5 | 应用 AI 网关与跨洋全栈优化 | TCP+UDP 全栈大水管，防 OOM 钳位，**大多数 VPS 推荐** |
-| 6 | BBR v3 智能带宽动态调优 | 按物理带宽与 RTT 精算 BDP 缓冲区 |
+| 6 | BBR v3 智能带宽动态调优 | 按物理带宽与 RTT 精算 BDP 缓冲区（默认单连接上限 128MB，可用 `BBR_MAX_SOCKET_MB` 调整） |
 | 7 | 应用亚太短链路低延迟调优 | 港 / 日 / 新直连线路，低延迟优先 |
 | 8 | 检查 TCP / UDP 端口占用 | 排查 80 / 443 / 8443 等常用端口冲突 |
 | 9 | 还原系统出厂网络设置 | 清空持久化参数，回退系统默认 |
 | 10 | 卸载自建 BBRv3 内核 | 校验官方备用内核后回滚 GRUB 引导 |
 | 11 | 彻底卸载 bbr-v3-pro | 清空配置、删除快捷命令与临时文件 |
-| 12 | 更新 bbr-v3-pro 到最新版 | 一键升级快捷命令，支持识别 Fork 仓库 |
-| 13 | 安全禁用 IPv6 | 含当前 SSH 会话防失联检测与可逆状态备份 |
+| 12 | 更新 bbr-v3-pro 到最新版 | 原子替换快捷命令并自动重载新版菜单，支持识别 Fork 仓库 |
+| 13 | 安全禁用 IPv6 | 含自定义 SSH 端口与双栈防失联检测、可逆状态备份，保留 `lo` 回环口 |
 | 14 | 恢复 IPv6 默认状态 | 还原禁用前保存的 IPv6 快照并清理持久化文件 |
+| 15 | 应用 CVE 安全缓解 | 显式写入 `esp4`/`esp6`/`rxrpc` 黑名单并尝试卸载已加载高危模块 |
 | 0 | 退出管理系统 | 退出当前控制台 |
 
 ### 更新与版本
 
 ```bash
-bbr --version        # bbr-v3-pro v2.1.0
+bbr --version        # bbr-v3-pro v2.3.0
 bbr --update         # 把快捷命令更新到最新版
 ```
 
@@ -237,19 +240,21 @@ bbr --update --force
 - **无线与近场外设**：禁用 `WLAN`、`WIRELESS`、`BT`（蓝牙）、`NFC`、`HAMRADIO`、`INPUT_JOYSTICK`、`GAMEPORT`
 - **冗余架构与调试符号**：ARM64 禁用 `CPU_BIG_ENDIAN`；全架构禁用 `DEBUG_INFO`，大幅缩减 `.deb` 包体积与小内存机器 `initramfs` 占用
 
-### 2. DKMS 第三方内核模块兼容（保留 `.config`）
+### 2. 树内驱动与 `linux-headers` `.config` 保留
 
-Linux 主线 `scripts/package/install-extmod-build` 在制作 `linux-headers-*.deb` 时默认会删掉 `.config`（仅留 `include/config/auto.conf`），导致 WireGuard、ZFS 或网卡 DKMS 模块编译报错。本项目在打包前通过 `scripts/prepare-kernel-packaging.sh` 将完整 `.config` 注入 `linux-headers` 包并由 CI 强制校验。
+本项目内核已直接内置 WireGuard 模块（`CONFIG_WIREGUARD=m`），VPS 常见 WireGuard 场景**无需 DKMS 编译**。对于仍需查阅内核配置的第三方模块，Linux 主线 `scripts/package/install-extmod-build` 在制作 `linux-headers-*.deb` 时默认会删掉 `.config`（仅留 `include/config/auto.conf`），本项目在打包前通过 `scripts/prepare-kernel-packaging.sh` 将完整 `.config` 注入 `linux-headers` 包并由 CI 强制校验。
 
-### 3. 安装期五道防变砖门禁与自动回滚
+> 注：由于 CI `x86_64` 构建机使用较新的 GCC / glibc，在 Debian 12 / Ubuntu 22.04 上直接编译外部第三方 DKMS 模块（如 ZFS / 第三方闭源驱动）时，可能会因编译器版本或 glibc ABI 差异失败；安装器检测到本机已登记 DKMS 模块且 GCC 主版本低于内核构建版本时会提前给出告警。
+
+### 3. 安装期防变砖门禁与安全回滚
 
 `--install-kernel` 在真正替换内核与引导前，依次执行以下保护：
 
-1. **DKMS 兼容性预检**：扫描系统中已登记的 DKMS 模块，若存在损坏状态提前阻断；
-2. **安装包对与云平台配置门禁**：校验 `linux-image` 与 `linux-headers` 版本严格一致，并提取包内 `.config` 核验 VirtIO / Hyper-V 关键驱动是否齐备；
+1. **运行环境与前置门禁**：拦截 OpenVZ / LXC 等容器型 VPS 换核；检测 UEFI Secure Boot（Azure Trusted Launch / GCP Shielded VM 等未关闭前默认拒绝安装未签名内核）；校验 `/boot`（>= 150MB）与临时目录（>= 300MB）可用空间；
+2. **安装包校验与云平台配置门禁**：默认要求 Release 提供完整 `SHA256SUMS`（fail-closed，特殊历史包需显式 `--allow-unverified`），校验 `linux-image` 与 `linux-headers` 版本严格一致，并提取包内 `.config` 核验 Hyper-V 关键驱动是否齐备；
 3. **引导状态快照备份**：安装前自动备份 `/etc/default/grub` 与 `/boot/grub/grub.cfg`；
-4. **启动链完整性断言**：安装后校验 `/boot/vmlinuz-<ver>`、`/boot/initrd.img-<ver>` 与 `grub.cfg` 菜单项；在 Hyper-V / Azure 机器上额外通过 `lsinitramfs` 核验 `hv_vmbus` / `hv_storvsc` / `hv_netvsc` 已打入 `initramfs`；
-5. **失败自动回滚**：一旦 `dpkg` 安装或启动链校验失败，自动卸载半成品内核包、恢复备份的 GRUB 状态并重新生成引导配置。
+4. **启动链完整性断言**：安装后确认包状态确为 `install ok installed`，校验非空 `/boot/vmlinuz-<ver>`、`/boot/initrd.img-<ver>` 与 `grub.cfg` 菜单项；在 Hyper-V / Azure 机器上（`hv_vmbus` 已内建 `=y`）额外通过 `lsinitramfs` 核验 `hv_storvsc` / `hv_netvsc` 已打入 `initramfs`；
+5. **失败安全回滚**：一旦安装或启动链校验失败，确认目标内核非当前运行内核且系统存在官方备用内核后，自动卸载问题内核包并恢复备份的 GRUB 引导配置。
 
 ---
 
@@ -330,15 +335,16 @@ net.netfilter.nf_conntrack_max = <按内存分档：32768 / 65536 / 131072 / 262
 | 物理内存 | 单 Socket 缓冲区上限 | 网卡接收队列 | SYN 半连接队列 | `nf_conntrack_max`（启用 NAT 时） |
 |---|---|---|---|---|
 | < 600 MB | 8 MB | 4096 | 2048 | 32768 |
-| 600 MB ~ 1.5 GB | 16 MB | 4096 | 4096 | 65536 |
+| 600 MB ~ 1 GB | 16 MB | 4096 | 4096 | 65536 |
+| 1 GB ~ 1.5 GB | 16 MB | 10000 | 4096 | 65536 |
 | 1.5 GB ~ 4 GB | 32 MB | 10000 | 8192 | 131072 |
 | > 4 GB | 32 MB | 10000 | 8192 | 262144 |
 
 ### 四重硬保护
 
-1. 单 Socket 上限受 `物理内存 × 15%` 硬顶约束；
+1. 单 Socket 上限受 `物理内存 × 15%` 硬顶约束（`--tune=smart` 默认额外封顶 128 MB，可通过 `BBR_MAX_SOCKET_MB` 调整）；
 2. 物理内存 < 256 MB 时跳过 `tcp_mem` 压缩，避免误缩正常连接；
-3. `net.core.somaxconn`、`tcp_max_syn_backlog` 与 `nf_conntrack_max` 均遵循**只升不降**原则；
+3. `net.core.somaxconn`、`tcp_max_syn_backlog` 与 `nf_conntrack_max` 均遵循**只升不降**原则，且冲突清理仅针对本次实际写入的键，绝不误注释用户原有更高配置；
 4. 仅在系统已激活 `nf_conntrack`（如开启 NAT 转发、UFW 或 Hy2 端口跳跃）时才扩容连接追踪表并收紧超时，纯直连主机不强行加载该模块。
 
 ---
@@ -367,7 +373,7 @@ python3 cve_2026_31431_detector.py --json   # JSON 结构化报告（便于自�
 bbr --mitigate-cve
 ```
 
-写入黑名单并尝试卸载高危模块。该动作已与日常菜单交互解耦，**浏览菜单不会误掐断已有的 IPsec VPN 隧道**。
+写入黑名单并尝试卸载高危模块。该动作已与日常菜单启动完全解耦，**打开或浏览菜单不会写入黑名单，也不会影响已有的 IPsec VPN 隧道**；如需启用，显式执行 `bbr --mitigate-cve` 或菜单第 15 项。
 
 ---
 
@@ -533,9 +539,7 @@ make bindeb-pkg -j$(nproc) LOCALVERSION=-bbrv3 KDEB_COMPRESS=gzip skipdbg=true
 
 `patches/` 中的 BBRv3 代码源自 Google 的 BBR 团队，官方发布在 [google/bbr](https://github.com/google/bbr) 的 `v3` 分支（GPLv2 / BSD 双许可）。Google 给出的是整棵内核源码树而非 `.patch`，本项目把它整理成可直接 `git apply` 的补丁，并按内核大版本逐个对齐上下文（7.0 / 7.1 / 7.2 / 7.3）。
 
-补丁里还含一层为适配 Linux 主线而写的兼容代码，这部分不属于 Google 原版：Google 分支依赖的 `tcp_ecn_mode_any()` 在此改写为内联判断，`.cwnd_event_tx_start` 回调则通过 `struct tcp_congestion_ops` 补进主线头文件。
-
-因此**升级内核大版本时补丁必须重新对齐**，不能直接复用。若 `patches/bbrv3-linux-<新版本>.patch` 不存在，脚本会回退到版本号最大的旧补丁并打印提示，但上下文是否仍然吻合并无保证。
+Linux 7.x 主线已内置 `tcp_ecn_mode_any()` 与 `.cwnd_event_tx_start`，补丁将其余 Google BBRv3 状态机、ECN 扩展、`struct tcp_skb_cb` 与 `rate_sample` 字段精确对齐到对应主线版本。因此**升级内核大版本时补丁仍需重新对齐**，不能直接复用。若 `patches/bbrv3-linux-<新版本>.patch` 不存在，脚本会回退到版本号最大的旧补丁并打印提示，但上下文是否仍然吻合并无保证。
 
 ---
 
@@ -587,9 +591,14 @@ bbr --version
 
 ## 已知限制
 
-1. **主要验证环境**：Debian 12 / Ubuntu 24.04，x86_64 与 ARM64，主流 KVM / Hyper-V 云平台。极小内存（< 128MB）尚未做深度压测。
-2. **安装指定历史版本内核**：默认 `--install-kernel` 安装最新 Release；如需安装本仓库已发布的指定历史版本，可使用 `--install-kernel=<ver>`（例如 `--install-kernel=7.3.1`）。
-3. **不支持非 Debian 系发行版**（RHEL、Alpine、Arch 等）。
+1. **适用环境**：面向 Debian 12+ / Ubuntu 22.04+ / Ubuntu 24.04+（x86_64 / ARM64）的 KVM / Hyper-V（Azure）/ Xen / VMware 全虚拟化 VPS。不支持非 Debian 系发行版（RHEL、Alpine、Arch 等）。极小内存（< 128MB）尚未做深度压测。
+2. **容器型 VPS（OpenVZ / LXC）**：共享宿主机内核，不支持安装或卸载内核（脚本会直接拦截）；`--apply-bbr` 与 `--tune=*` 仍可尝试执行，但会提前告警部分参数可能受宿主机限制无法写入。
+3. **UEFI Secure Boot**：自建内核 `vmlinuz` 未做 Shim / MOK 签名；开启 Secure Boot 的主机（如 Azure Trusted Launch、GCP Shielded VM）默认会被安装器拦截，需先在云控制台关闭 Secure Boot 或自行签名后再使用 `--allow-secure-boot`。
+4. **内核裁剪取舍**：
+   - 关闭了 `DEBUG_INFO_BTF`（不生成 `/sys/kernel/btf/vmlinux`），依赖 CO-RE BTF 的 eBPF 工具（如 Cilium、Falco、bpftrace）不可用；
+   - 关闭了 `XFRM_ESP` / `INET_ESP` / `INET6_ESP` / `AF_RXRPC`，**不支持 IPsec / L2TP-IPsec VPN**（WireGuard 已作为树内模块 `CONFIG_WIREGUARD=m` 编入，不受影响且无需 DKMS）；
+   - CI `x86_64` 使用较新 GCC / glibc 构建，在 Debian 12 / Ubuntu 22.04 上编译第三方外部 DKMS 模块（如 ZFS / 第三方闭源驱动）可能因工具链差异失败。
+5. **安装指定历史版本内核**：默认 `--install-kernel` 安装最新稳定版本 Release；如需安装指定历史版本，可使用 `--install-kernel=<ver>`（例如 `--install-kernel=7.3.1`，直接按 tag 查询不受分页限制）。
 
 ### 已实机验证的功能
 
@@ -629,7 +638,7 @@ bbr-v3-pro/
 ├── arm64.config                      # ARM64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── x86-64.config                     # x86_64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── cve_2026_31431_detector.py        # 运行态 CVE 检测脚本 (防主动装载 / 支持 --json)
-├── install.sh                        # 核心管理脚本 (v2.2.0)
+├── install.sh                        # 核心管理脚本 (v2.3.0)
 ├── LICENSE                       # MIT 开源协议
 └── README.md                     # 完整技术手册与使用指南
 ```

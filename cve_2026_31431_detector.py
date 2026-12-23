@@ -16,7 +16,7 @@ import platform
 import socket
 import subprocess
 import sys
-from typing import Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 
 def get_kernel_release() -> str:
@@ -128,11 +128,32 @@ def check_af_alg_aead_bind(
 
 
 def read_security_conf(path: str) -> str:
+    """读取单个 modprobe 配置文件，或聚合读取目录下所有 *.conf 文件。"""
     if not os.path.exists(path):
         return ""
+    if os.path.isdir(path):
+        chunks: List[str] = []
+        try:
+            entries = sorted(os.listdir(path))
+        except OSError:
+            return ""
+        for name in entries:
+            if not name.endswith(".conf"):
+                continue
+            full_path = os.path.join(path, name)
+            if not os.path.isfile(full_path):
+                continue
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                chunks.append(f"# __bbr_src__: {full_path}\n{content}\n")
+            except OSError:
+                continue
+        return "\n".join(chunks)
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            return f.read()
+            content = f.read()
+        return f"# __bbr_src__: {path}\n{content}"
     except OSError:
         return ""
 
@@ -146,6 +167,30 @@ def has_rule(text: str, rule: str) -> bool:
     return False
 
 
+def has_any_rule(text: str, rules: Sequence[str]) -> bool:
+    return any(has_rule(text, rule) for rule in rules)
+
+
+def find_rule_sources(text: str, rules: Sequence[str]) -> List[str]:
+    """根据 read_security_conf 注入的来源标记，返回命中任一规则的配置文件路径列表。"""
+    token_sets = [rule.split() for rule in rules]
+    current_src: Optional[str] = None
+    sources: List[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("# __bbr_src__:"):
+            current_src = stripped.split(":", 1)[1].strip()
+            continue
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        tokens = line.split()
+        if any(tokens == ts for ts in token_sets):
+            if current_src and current_src not in sources:
+                sources.append(current_src)
+    return sources
+
+
 def main(json_output: bool = False) -> None:
     if "--json" in sys.argv[1:]:
         json_output = True
@@ -154,27 +199,33 @@ def main(json_output: bool = False) -> None:
     aead_cfg = parse_aead_config(cfg)
     mod_loaded = is_module_loaded("algif_aead")
 
-    security_conf_path = "/etc/modprobe.d/99-bbr-v3-pro-security.conf"
+    security_conf_path = "/etc/modprobe.d"
     security_conf = read_security_conf(security_conf_path)
 
+    aead_rule_groups = (
+        ("blacklist algif_aead",),
+        ("install algif_aead /bin/false", "install algif_aead /bin/true"),
+    )
     aead_rules_ok = all(
-        has_rule(security_conf, rule)
-        for rule in (
-            "blacklist algif_aead",
-            "install algif_aead /bin/false",
-        )
+        has_any_rule(security_conf, group) for group in aead_rule_groups
+    )
+    aead_sources = find_rule_sources(
+        security_conf, [r for group in aead_rule_groups for r in group]
     )
 
+    dirtyfrag_rule_groups = (
+        ("blacklist esp4",),
+        ("install esp4 /bin/false", "install esp4 /bin/true"),
+        ("blacklist esp6",),
+        ("install esp6 /bin/false", "install esp6 /bin/true"),
+        ("blacklist rxrpc",),
+        ("install rxrpc /bin/false", "install rxrpc /bin/true"),
+    )
     dirtyfrag_rules_ok = all(
-        has_rule(security_conf, rule)
-        for rule in (
-            "blacklist esp4",
-            "install esp4 /bin/false",
-            "blacklist esp6",
-            "install esp6 /bin/false",
-            "blacklist rxrpc",
-            "install rxrpc /bin/false",
-        )
+        has_any_rule(security_conf, group) for group in dirtyfrag_rule_groups
+    )
+    dirtyfrag_sources = find_rule_sources(
+        security_conf, [r for group in dirtyfrag_rule_groups for r in group]
     )
 
     bind_ok, bind_msg = check_af_alg_aead_bind(
@@ -242,8 +293,13 @@ def main(json_output: bool = False) -> None:
     dirtyfrag_runtime_exposed = esp4_loaded or esp6_loaded or rxrpc_loaded
     dirtyfrag_cfg_exposed = any(v in {"y", "m"} for v in (xfrm_esp, inet_esp, inet6_esp, af_rxrpc))
     dirtyfrag_has_builtin = any(v == "y" for v in (xfrm_esp, inet_esp, inet6_esp, af_rxrpc))
-    dirtyfrag_cfg_all_disabled = cfg_present and all(
-        v == "n" for v in (xfrm_esp, inet_esp, inet6_esp, af_rxrpc)
+    # 注：CONFIG_XFRM_ESP 在 Linux Kconfig 中为无 prompt 的被选 bool，当 INET_ESP 与 INET6_ESP
+    # 均关闭时 olddefconfig 不会输出 "# CONFIG_XFRM_ESP is not set" 行；只要 xfrm_esp 未启用
+    # 且其余三项显式为 n，即代表编译期风险面已完全关闭。
+    dirtyfrag_cfg_all_disabled = (
+        cfg_present
+        and xfrm_esp not in {"y", "m"}
+        and all(v == "n" for v in (inet_esp, inet6_esp, af_rxrpc))
     )
 
     # 高危：模块在内存中运行，或有 built-in 编入，或配置开启但黑名单不完整
@@ -268,6 +324,7 @@ def main(json_output: bool = False) -> None:
                 "config_crypto_user_api_aead": aead_cfg,
                 "algif_aead_loaded": mod_loaded,
                 "blacklist_rules_ok": aead_rules_ok,
+                "rules_source": aead_sources,
                 "af_alg_bind_ok": bind_ok,
                 "af_alg_bind_msg": bind_msg,
                 "status": "high_risk" if cve_high_risk else ("reduced" if cve_reduced else "uncertain"),
@@ -281,6 +338,7 @@ def main(json_output: bool = False) -> None:
                 "esp6_loaded": esp6_loaded,
                 "rxrpc_loaded": rxrpc_loaded,
                 "blacklist_rules_ok": dirtyfrag_rules_ok,
+                "rules_source": dirtyfrag_sources,
                 "status": "high_risk" if dirtyfrag_high_risk else ("reduced" if dirtyfrag_reduced else "uncertain"),
             },
         }

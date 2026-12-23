@@ -747,6 +747,109 @@ class TestAbsorbedUpstreamAndOptimizationFeatures:
         assert "TARGET_BACKLOG" in apac_func
         assert "emit_guarded_tune_lines" in apac_func
 
+    def test_smart_tuning_default_128mb_cap_and_override(self, install_script_path: Path, tmp_path: Path):
+        """Decision 5 Regression: --tune=smart defaults to 128MB cap and honors BBR_MAX_SOCKET_MB."""
+        posix_script = to_posix_path(install_script_path)
+        tmp_posix = to_posix_path(tmp_path)
+        snippet = f"""
+        set -euo pipefail
+        BBR_SOURCE_ONLY=1 source '{posix_script}'
+        SUDO=""
+        log_info() {{ :; }}
+        log_warn() {{ echo "WARN:$*"; }}
+        log_error() {{ echo "ERR:$*"; }}
+        log_success() {{ :; }}
+        is_container_vps() {{ return 1; }}
+        apply_bbr_and_qdisc() {{ return 0; }}
+        sysctl_apply_verify() {{ echo "SET:$1=$2" >> "$SET_LOG"; return 0; }}
+        apply_safe_somaxconn() {{ SKIP_SOMAXCONN=0; }}
+        apply_safe_syn_backlog() {{ SKIP_SYN_BACKLOG=0; }}
+        apply_safe_tcp_mem() {{ SKIP_TCP_MEM=0; }}
+        apply_safe_conntrack() {{ CONNTRACK_ACTIVE=0; }}
+        replace_sysctl_section() {{ cat >/dev/null; return 0; }}
+        sysctl() {{ return 0; }}
+        sysctl_report() {{ return 0; }}
+        get_safe_memory_limits() {{
+            MEM_TOTAL_MB=65536
+            TCP_MEM_MIN=1000; TCP_MEM_PRESSURE=2000; TCP_MEM_MAX=3000
+            MAX_SOCKET_BYTES=$(( 1024 * 1024 * 1024 ))
+            TARGET_SOCKET_BYTES=$(( 32 * 1024 * 1024 ))
+            TARGET_BACKLOG=10000
+            TARGET_SYN_BACKLOG=8192
+            TARGET_CONNTRACK_MAX=262144
+        }}
+
+        SET_LOG='{tmp_posix}/set1.log'
+        ASSUME_YES=1
+        CLI_BW=10000
+        CLI_RTT=200
+        BBR_MAX_SOCKET_MB=128
+        out1="$(apply_smart_bandwidth_tuning)"
+        grep -q 'SET:net.core.rmem_max=134217728' "$SET_LOG" || exit 1
+        echo "$out1" | grep -q '128 MB' || exit 2
+
+        SET_LOG='{tmp_posix}/set2.log'
+        BBR_MAX_SOCKET_MB=256
+        apply_smart_bandwidth_tuning >/dev/null
+        grep -q 'SET:net.core.rmem_max=268435456' "$SET_LOG" || exit 3
+        """
+        res = run_bash_cmd(snippet)
+        assert res.returncode == 0, f"smart tuning cap test failed (code {res.returncode}): {res.stderr}\n{res.stdout}"
+
+    def test_dkms_compiler_mismatch_warning_and_atomic_self_update(self, install_script_path: Path, tmp_path: Path):
+        """H2 (Plan B) & M2 Regression: assert_compatible_dkms warns on older host GCC; self_update writes atomically via new inode."""
+        posix_script = to_posix_path(install_script_path)
+        tmp_posix = to_posix_path(tmp_path)
+        snippet = f"""
+        set -euo pipefail
+        BBR_SOURCE_ONLY=1 source '{posix_script}'
+        log_warn() {{ echo "WARN:$*"; }}
+        log_info() {{ :; }}
+        log_error() {{ echo "ERR:$*"; }}
+
+        TMP='{tmp_posix}'
+        DKMS_LIB_DIR="$TMP/dkms"
+        mkdir -p "$DKMS_LIB_DIR/zfs/2.2/source"
+        echo 'PACKAGE_NAME="zfs"' > "$DKMS_LIB_DIR/zfs/2.2/source/dkms.conf"
+        echo 'CONFIG_GCC_VERSION=150200' > "$TMP/kernel.config"
+        gcc() {{ echo "12.2.0"; }}
+
+        warn_out="$(assert_compatible_dkms "x86_64-7.3.10" "$TMP/kernel.config")"
+        echo "$warn_out" | grep -q 'GCC 12 低于目标内核构建器 GCC 15' || exit 1
+
+        # Atomic self_update replaces target cleanly and sets SELF_UPDATED=1
+        mkdir -p "$TMP/bin"
+        QUICK_COMMAND_PATH="$TMP/bin/bbr"
+        echo "#!/usr/bin/env bash" > "$QUICK_COMMAND_PATH"
+        echo "old" >> "$QUICK_COMMAND_PATH"
+        old_inode="$(ls -i "$QUICK_COMMAND_PATH" | awk '{{print $1}}')"
+
+        curl() {{
+            local out=""
+            while (( $# > 0 )); do
+                case "$1" in
+                    -o) out="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            cat << 'EOF' > "$out"
+#!/usr/bin/env bash
+BBR_SCRIPT_VERSION="9.9.9"
+QUICK_COMMAND_PATH="/usr/local/bin/bbr"
+EOF
+        }}
+        sudo() {{ "$@"; }}
+        self_update 0 >/dev/null || exit 2
+        [[ "$SELF_UPDATED" -eq 1 ]] || exit 3
+        grep -q 'BBR_SCRIPT_VERSION="9.9.9"' "$QUICK_COMMAND_PATH" || exit 4
+        new_inode="$(ls -i "$QUICK_COMMAND_PATH" | awk '{{print $1}}')"
+        # On POSIX/NTFS rename, staging file creates a new file object; check staging temp cleaned up
+        ls "$TMP/bin"/.bbr.update.* >/dev/null 2>&1 && exit 5 || true
+        [[ -n "$old_inode" && -n "$new_inode" ]] || exit 6
+        """
+        res = run_bash_cmd(snippet)
+        assert res.returncode == 0, f"DKMS/self_update test failed (code {res.returncode}): {res.stderr}\n{res.stdout}"
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

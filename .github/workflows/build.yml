@@ -29,12 +29,8 @@ env:
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   GH_REPO: ${{ github.repository }}
 
-permissions:
-  contents: write
-  actions: write
-  # 失败时开 issue 提醒。没有这个权限，notify-failure 会以 403 结束，
-  # 失败告警本身失败——比没有告警更危险。
-  issues: write
+# 最小权限原则：顶层不授予写权限，由各 job 按需单独声明。
+permissions: {}
 
 concurrency:
   group: bbrv3-kernel-build
@@ -46,6 +42,8 @@ concurrency:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       kernel_version: ${{ steps.plan.outputs.kernel_version }}
       raw_kernel_version: ${{ steps.plan.outputs.raw_kernel_version }}
@@ -179,6 +177,8 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.build_needed == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
       - name: 删除旧的工作流运行记录
         # 锁到 v2.1.0 的完整提交 SHA：标签理论上可被移动，SHA 不可变，
@@ -195,6 +195,8 @@ jobs:
     # 去掉该依赖后两者并行执行，cleanup 出错也不阻塞编译与发布。
     needs: [preflight]
     if: ${{ always() && needs.preflight.outputs.build_needed == 'true' }}
+    permissions:
+      contents: write
     # 实测编译 81~101 分钟，此处留约一倍余量：既避免正常构建被误杀，
     # 也避免卡死的任务占着并发组把后续排队任务堵到默认 6 小时上限。
     timeout-minutes: 180
@@ -411,10 +413,9 @@ jobs:
             touch "./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}"
             echo "FORCE_REBUILD is enabled; publishing this build regardless of existing release."
             if gh release view "$tag" >/dev/null 2>&1; then
-              for old_asset in $(gh release view "$tag" --json assets --jq '.assets[].name | select(startswith("linux-"))' 2>/dev/null || true); do
-                echo "Deleting superseded asset from $tag: $old_asset"
-                gh release delete-asset "$tag" "$old_asset" --yes || true
-              done
+              # 不在上传前删除旧包，避免上传失败或窗口期内 Release 残缺；
+              # 上传完成后再按新包清单清理被替代的旧 linux-*.deb。
+              echo "FORCE_REBUILD_CLEANUP=true" >> "$GITHUB_ENV"
             fi
           elif gh release view "$tag" >/dev/null 2>&1; then
             echo "PUBLISH_NEEDED=false" >> "$GITHUB_ENV"
@@ -442,7 +443,8 @@ jobs:
 
       - name: 发布到 GitHub Release
         if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true'
-        uses: softprops/action-gh-release@v2
+        # 锁定完整提交 SHA，防止第三方可变标签引入供应链风险
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ matrix.arch }}-${{ env.KERNEL_VERSION }}${{ matrix.release_suffix }}
           files: |
@@ -455,10 +457,30 @@ jobs:
             Debian 包版本: ${{ env.KDEB_PKGVERSION }}
             ${{ env.PATCH_FUZZ_NOTE == '1' && '⚠️ 本次 BBRv3 补丁以 fuzz 方式应用，上下文与预期不符，请谨慎使用并尽快刷新 patches/ 中的补丁文件。' || '' }}
 
+      - name: 清理 force_rebuild 遗留旧资产
+        if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' && env.FORCE_REBUILD_CLEANUP == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ matrix.arch }}-${KERNEL_VERSION}${{ matrix.release_suffix }}"
+          declare -A keep_assets=()
+          for f in ./kernel/linux-*.deb; do
+            [ -f "$f" ] || continue
+            keep_assets["$(basename "$f")"]=1
+          done
+          while IFS= read -r existing_asset; do
+            [ -n "$existing_asset" ] || continue
+            if [ -z "${keep_assets[$existing_asset]:-}" ]; then
+              echo "Deleting superseded asset from $tag: $existing_asset"
+              gh release delete-asset "$tag" "$existing_asset" --yes || true
+            fi
+          done < <(gh release view "$tag" --json assets --jq '.assets[].name | select(startswith("linux-"))' 2>/dev/null || true)
+
   update-config-baseline:
     needs: [preflight, build]
     if: ${{ always() && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -511,12 +533,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add x86-64.config arm64.config
           git commit -m "Refresh generated kernel config baselines [skip ci]"
-          # 浅克隆（actions/checkout 默认 fetch-depth: 1）下 rebase 容易失败。
-          # 失败就放弃本轮回写，不要在 rebase 半途的状态上硬推：配置基线晚一轮
-          # 更新没有危害，把 main 推坏有。
+          # 并发提交冲突时 rebase 可能失败。失败就放弃本轮回写，
+          # 不要在 rebase 半途的状态上硬推：配置基线晚一轮更新没有危害，把 main 推坏有。
           if ! git pull --rebase origin "${{ github.ref_name }}"; then
             git rebase --abort 2>/dev/null || true
-            echo "::warning title=配置基线回写跳过::git pull --rebase 失败（浅克隆常见），本轮不更新基线"
+            echo "::warning title=配置基线回写跳过::git pull --rebase 失败（可能存在并发推送冲突），本轮不更新基线"
             exit 0
           fi
           git push origin "HEAD:${{ github.ref_name }}"
@@ -527,20 +548,27 @@ jobs:
     needs: [preflight, build]
     if: ${{ always() && (needs.preflight.result == 'failure' || needs.build.result == 'failure') }}
     runs-on: ubuntu-latest
+    permissions:
+      # 失败时开 issue 提醒。没有这个权限，notify-failure 会以 403 结束，
+      # 失败告警本身失败——比没有告警更危险。
+      issues: write
     steps:
       - name: 开 issue 记录失败
         # 这条流水线全自动：出包、发 Release、回写基线都不需要人看着。
         # 没有告警的话，构建红了只会在 Actions 页面里躺着，直到有人恰好想起来
         # 去看一眼——而那时坏包可能已经被用户下载了。
         uses: actions/github-script@v7
+        env:
+          KERNEL_VERSION: ${{ needs.preflight.outputs.kernel_version }}
         with:
           script: |
             const title = '定时构建失败';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
             const runUrl = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
+            const kernelVersion = process.env.KERNEL_VERSION || '未知（preflight 未产出）';
             const body = [
               `- 触发方式：\`${context.eventName}\``,
-              `- 内核版本：\`${{ needs.preflight.outputs.kernel_version || '未知（preflight 未产出）' }}\``,
+              `- 内核版本：\`${kernelVersion}\``,
               `- 运行记录：${runUrl}`,
               '',
               '修复后请手动关闭本 issue。',

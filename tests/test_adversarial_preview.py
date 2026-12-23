@@ -630,9 +630,39 @@ class TestBuildWorkflowDAGAndMatrix:
             isinstance(cip, str) and "workflow_dispatch" in cip
         ), f"unexpected concurrency cancel-in-progress: {cip!r}"
 
+        # 最小权限原则：顶层不授予写权限，按需拆分到各个 job
         perms = build_workflow_yaml.get("permissions", {})
-        assert perms.get("contents") == "write"
-        assert perms.get("actions") == "write"
+        assert perms == {}, f"Top-level permissions must be empty for least privilege, got: {perms}"
+
+        jobs = build_workflow_yaml["jobs"]
+        assert jobs["preflight"].get("permissions") == {"contents": "read"}
+        assert jobs["cleanup"].get("permissions") == {"actions": "write"}
+        assert jobs["build"].get("permissions") == {"contents": "write"}
+        assert jobs["update-config-baseline"].get("permissions") == {"contents": "write"}
+        assert jobs["notify-failure"].get("permissions") == {"issues": "write"}
+
+    def test_release_action_pinned_and_post_upload_cleanup(self, repo_root: Path):
+        """Verify softprops/action-gh-release is SHA-pinned, force_rebuild cleans up AFTER upload, and notify-failure uses env."""
+        content = (repo_root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+
+        # 1. Third-party release action must be pinned to a full 40-char commit SHA
+        assert re.search(
+            r"uses:\s*softprops/action-gh-release@[0-9a-f]{40}\b", content
+        ), "softprops/action-gh-release must be pinned to a full 40-char commit SHA"
+        assert "softprops/action-gh-release@v2" not in content
+
+        # 2. force_rebuild must delete superseded assets AFTER uploading the new release, not before
+        upload_pos = content.find("softprops/action-gh-release@")
+        delete_pos = content.find("gh release delete-asset")
+        assert upload_pos != -1 and delete_pos != -1
+        assert delete_pos > upload_pos, (
+            "Superseded release assets must be deleted AFTER uploading new assets to avoid broken release windows"
+        )
+
+        # 3. notify-failure should pass kernel_version via env instead of direct JS interpolation
+        notify_section = content.split("notify-failure:")[1]
+        assert "process.env.KERNEL_VERSION" in notify_section
+        assert "${{ needs.preflight.outputs.kernel_version ||" not in notify_section
 
     def test_job_dependency_dag(self, build_workflow_yaml: dict):
         """Verify the DAG edges: preflight -> {cleanup || build} -> update-config-baseline."""

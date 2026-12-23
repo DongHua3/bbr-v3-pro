@@ -258,3 +258,62 @@ def test_r3_t4_no_unreferenced_dead_code_in_detector(detector_path: Path):
     assert len(occurrences) >= 3, (
         f"mod_loaded should be defined, passed into functions, and evaluated in conclusions, found {len(occurrences)}"
     )
+
+
+def test_r3_t4_real_repo_kernel_configs_report_reduced_without_blacklist(repo_root: Path, detector_module, capsys):
+    """M1 Regression: Real x86-64.config and arm64.config (where promptless XFRM_ESP is omitted) must report reduced."""
+    import json
+
+    for cfg_name in ("x86-64.config", "arm64.config"):
+        real_cfg = (repo_root / cfg_name).read_text(encoding="utf-8")
+        with patch.object(detector_module, "get_kernel_release", return_value="7.3.10-bbrv3"), \
+             patch.object(detector_module, "read_kernel_config", return_value=real_cfg), \
+             patch.object(detector_module, "read_security_conf", return_value=""), \
+             patch.object(detector_module, "is_module_loaded", return_value=False), \
+             patch.object(detector_module, "check_af_alg_aead_bind", return_value=(False, "跳过")):
+            detector_module.main(json_output=True)
+            report = json.loads(capsys.readouterr().out)
+            assert report["cve_2026_31431"]["status"] == "reduced", f"{cfg_name} CVE status mismatch: {report}"
+            assert report["dirty_frag"]["status"] == "reduced", f"{cfg_name} Dirty Frag status mismatch: {report}"
+
+
+def test_r3_t2_read_security_conf_directory_aggregation_and_bin_true(detector_module, tmp_path: Path, capsys):
+    """M1 Regression: read_security_conf aggregates all *.conf files in a directory and accepts /bin/true."""
+    import json
+
+    modprobe_dir = tmp_path / "modprobe.d"
+    modprobe_dir.mkdir()
+    (modprobe_dir / "10-custom-esp.conf").write_text(
+        "blacklist esp4\ninstall esp4 /bin/true\nblacklist esp6\ninstall esp6 /bin/false\n",
+        encoding="utf-8",
+    )
+    (modprobe_dir / "20-custom-rxrpc.conf").write_text(
+        "blacklist rxrpc\ninstall rxrpc /bin/true\nblacklist algif_aead\ninstall algif_aead /bin/true\n",
+        encoding="utf-8",
+    )
+    (modprobe_dir / "ignored.txt").write_text("blacklist esp4\n", encoding="utf-8")
+
+    aggregated = detector_module.read_security_conf(str(modprobe_dir))
+    assert "blacklist esp4" in aggregated
+    assert "install rxrpc /bin/true" in aggregated
+
+    mock_kconfig = (
+        "CONFIG_CRYPTO_USER_API_AEAD=m\n"
+        "CONFIG_INET_ESP=m\n"
+        "CONFIG_INET6_ESP=m\n"
+        "CONFIG_AF_RXRPC=m\n"
+    )
+    with patch.object(detector_module, "get_kernel_release", return_value="6.8.0-generic"), \
+         patch.object(detector_module, "read_kernel_config", return_value=mock_kconfig), \
+         patch.object(detector_module, "read_security_conf", return_value=aggregated), \
+         patch.object(detector_module, "is_module_loaded", return_value=False), \
+         patch.object(detector_module, "check_af_alg_aead_bind", return_value=(False, "防御性跳过")):
+        detector_module.main(json_output=True)
+        report = json.loads(capsys.readouterr().out)
+        assert report["cve_2026_31431"]["blacklist_rules_ok"] is True
+        assert report["cve_2026_31431"]["status"] == "reduced"
+        assert str(modprobe_dir / "20-custom-rxrpc.conf") in report["cve_2026_31431"]["rules_source"]
+        assert report["dirty_frag"]["blacklist_rules_ok"] is True
+        assert report["dirty_frag"]["status"] == "reduced"
+        assert str(modprobe_dir / "10-custom-esp.conf") in report["dirty_frag"]["rules_source"]
+        assert str(modprobe_dir / "20-custom-rxrpc.conf") in report["dirty_frag"]["rules_source"]
