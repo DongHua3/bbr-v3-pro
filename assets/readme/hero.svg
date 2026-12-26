@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">bbr-v3-pro · Linux 内核管理与网络调优</title>
+  <desc id="desc">两条独立的网络路径接入一台 VPS。TCP 使用 BBRv3，UDP 可为 Hysteria2 配置端口跳跃。</desc>
+  <defs>
+    <!-- One chassis in an isometric projection. The left face receives packets. -->
+    <g id="chassis" stroke-linejoin="round" stroke-width="2">
+      <path d="M-150 0 0 74 150 0V42L0 116-150 42Z" fill="#172e43" stroke="#7998af"/>
+      <path d="M0 74 150 0V42L0 116Z" fill="#0b1829" stroke="#7998af"/>
+      <path d="M-150 0 0-74 150 0 0 74Z" fill="#233e55" stroke="#a4bed0"/>
+      <g transform="matrix(1 .493 0 1 -150 0)">
+        <rect x="12" y="12" width="26" height="18" rx="3" fill="#0b1829" stroke="currentColor"/>
+        <path d="M19 21H31" fill="none" stroke="currentColor" stroke-width="4"/>
+        <path d="M52 16H87M52 24H76" stroke="#7592a7"/>
+        <g fill="currentColor">
+          <circle cx="108" cy="21" r="3.6"/><circle cx="121" cy="21" r="3.6"/>
+          <circle cx="134" cy="21" r="3.6"/>
+        </g>
+      </g>
+      <g transform="matrix(1 -.493 0 1 0 74)">
+        <path d="M18 13V29M25 13V29M32 13V29M39 13V29M46 13V29M53 13V29M60 13V29M67 13V29M74 13V29M81 13V29M88 13V29M95 13V29" stroke="#5b788e" stroke-width="3"/>
+        <rect x="111" y="12" width="26" height="18" rx="3" fill="#233e55" stroke="#7998af"/>
+        <path d="M118 21H130" fill="none" stroke="currentColor" stroke-width="3"/>
+      </g>
+    </g>
+  </defs>
+
+  <rect width="1200" height="360" rx="24" fill="#0b1829"/>
+  <g id="wordmark" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif">
+    <path d="m65 67 12 11-12 11m18 0h16" fill="none" stroke="#5ce4c0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="120" y="86" font-family="ui-monospace,Consolas,monospace" font-size="24" letter-spacing="2" fill="#a4bed0">DEBIAN / UBUNTU</text>
+    <text x="58" y="202" font-size="100" font-weight="750" letter-spacing="-4" fill="#f2f7fc">bbr-<tspan fill="#5ce4c0">v3</tspan>-pro</text>
+    <text x="65" y="282" font-size="35" font-weight="500" letter-spacing="2" fill="#d7e6f0">Linux 内核管理与网络调优</text>
+  </g>
+
+  <g id="vps" transform="translate(990 118)">
+    <path d="M-150 106 0 32 150 106 0 180Z" fill="none" stroke="#2b475d" stroke-width="2" stroke-dasharray="6 6" transform="translate(0 28)"/>
+    <use xlink:href="#chassis" y="80" color="#74bbff"/>
+    <path d="M-131 56 0 121 131 56V76L0 141-131 76Z" fill="#0b1829" stroke="#46677e" stroke-width="2"/>
+    <path d="M-131 66 0 131 131 66" fill="none" stroke="#74bbff" stroke-width="3"/>
+    <use xlink:href="#chassis" color="#5ce4c0"/>
+    <path d="M-123 0 0-61 123 0 0 61Z" fill="#172e43" stroke="#617f96" stroke-width="2"/>
+    <g transform="matrix(1 .493 -1 .493 0 0)" stroke-linejoin="round" stroke-linecap="round" fill="none">
+      <path d="M-34-26-6 2-34 30M9 26H38" stroke="#5ce4c0" stroke-width="10"/>
+      <path d="M-50-45H-44M44-45H50M-50 45H-44M44 45H50" stroke="#a4bed0" stroke-width="4"/>
+    </g>
+  </g>
+
+  <g id="transport" font-family="ui-monospace,'SFMono-Regular',Consolas,monospace" font-size="26" font-weight="600">
+    <g fill="#5ce4c0">
+      <text x="606" y="108">TCP <tspan fill="#f2f7fc">BBRv3</tspan></text>
+      <path d="M610 132H777L818 151H859" stroke="#5ce4c0" stroke-width="3" fill="none"/>
+      <circle cx="610" cy="132" r="6"/>
+      <path d="M655 126H681V138H655ZM689 126H715V138H689ZM723 126H749V138H723Z"/>
+    </g>
+    <g fill="#74bbff">
+      <text x="606" y="188">UDP <tspan fill="#f2f7fc">Hy2</tspan></text>
+      <path d="M610 212H777L818 231H859M610 236H696L738 212M610 260H720L777 212" stroke="#74bbff" stroke-width="3" fill="none" stroke-linejoin="round"/>
+      <circle cx="610" cy="212" r="6"/><circle cx="610" cy="236" r="6"/><circle cx="610" cy="260" r="6"/>
+      <path d="M675 206H695V218H675ZM640 230H660V242H640ZM687 254H707V266H687Z"/>
+    </g>
+  </g>
+</svg>
