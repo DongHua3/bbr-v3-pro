@@ -15,7 +15,7 @@ set -u
 #   主版本 不兼容变更（配置文件路径、CLI 参数语义、菜单编号调整）
 #   次版本 新增功能（新调优预设、新 CLI 参数、新检查项）
 #   修订号 缺陷修复、文案与显示修正
-BBR_SCRIPT_VERSION="2.3.0"
+BBR_SCRIPT_VERSION="2.4.0"
 
 # 源码加载守卫：仅在被 source 且显式设置 BBR_SOURCE_ONLY=1 时跳过顶层环境检查与入口执行
 # 直接运行脚本时设置 BBR_SOURCE_ONLY=1 无法绕过 root/发行版/架构检查。
@@ -39,6 +39,12 @@ BBR_MAX_SOCKET_MB="${BBR_MAX_SOCKET_MB:-128}"
 BBR_MIN_BOOT_MB="${BBR_MIN_BOOT_MB:-150}"
 BBR_MIN_WORKDIR_MB="${BBR_MIN_WORKDIR_MB:-300}"
 SELF_UPDATED=0
+
+# 与独立 hy2 共用配置和服务。升级时同时更新提交和脚本摘要。
+HY2_REV="a5fb38dcb90c361ea7b34bf1e0326a371c9c05a2"
+HY2_SHA256="0d0fb059800d9bb5c386ad8e5c8ab67f83e96fac4a253d6ef90fb7f516792aac"
+HY2_STANDALONE="/usr/local/sbin/hy2"
+HY2_CACHE_DIR="/var/lib/bbr-v3-pro"
 
 # 校验 owner/repo 格式，防止环境变量注入非法 URL
 is_valid_github_repo() {
@@ -159,6 +165,86 @@ log_success() { echo -e "${GREEN}[OK]${PLAIN} $*"; }
 log_warn()    { echo -e "${YELLOW}[WARN]${PLAIN} $*"; }
 log_error()   { echo -e "${RED}[ERROR]${PLAIN} $*"; }
 
+hy2_verified() {
+    local digest
+    digest="$(sha256sum < "$1")" || return 1
+    [[ "${digest%% *}" == "$HY2_SHA256" ]]
+}
+
+fetch_hy2() {
+    local file="$1" url
+    for url in \
+        "https://raw.githubusercontent.com/DongHua3/3x-ui-hy2-hop/$HY2_REV/hy2_hop_tool.sh" \
+        "https://api.github.com/repos/DongHua3/3x-ui-hy2-hop/contents/hy2_hop_tool.sh?ref=$HY2_REV"; do
+        if command -v curl >/dev/null 2>&1; then
+            curl -q -fsSL --proto '=https' --connect-timeout 8 --max-time 30 \
+                -H 'Accept: application/vnd.github.raw+json' -o "$file" "$url" || continue
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q --https-only --timeout=15 --tries=1 \
+                --header='Accept: application/vnd.github.raw+json' -O "$file" "$url" || continue
+        else
+            log_error "获取 Hy2 工具需要 curl 或 wget。" >&2
+            return 1
+        fi
+        hy2_verified "$file" && return 0
+    done
+    log_error "Hy2 工具下载失败或 SHA-256 不匹配，已停止执行。" >&2
+    return 1
+}
+
+cache_hy2() {
+    local stage
+    mkdir -p "$HY2_CACHE_DIR" || return 1
+    stage="$(mktemp "$HY2_CACHE_DIR/.hy2.XXXXXX")" || return 1
+    if cp -- "$1" "$stage" && mv -fT -- "$stage" "$HY2_CACHE_DIR/hy2_hop_tool.sh"; then
+        return 0
+    fi
+    rm -f -- "$stage"
+    return 1
+}
+
+# 使用子进程隔离 Hy2 自己的 trap、退出码与交互输入。诊断信息不混入 JSON。
+run_hy2() (
+    local arg mode="" json=0 tmp candidate
+    # 上游 argparse 允许长选项缩写，且 --uninstall 优先于 --check。
+    # 不允许缩写或混用主操作，避免体检命令意外改动转发。
+    for arg in "$@"; do
+        case "$arg" in
+            --check|--apply|--uninstall|--monitor)
+                if [[ -n "$mode" && "$mode" != "$arg" ]]; then
+                    log_error "Hy2 操作冲突：$mode 与 $arg" >&2
+                    return 1
+                fi
+                mode="$arg" ;;
+            --json) json=1 ;;
+            --help|-h|--all|--dry-run|--force-v6|--main-port|--main-port=*|--hop-ports|--hop-ports=*) ;;
+            -*) log_error "未知 Hy2 选项：$arg，请查看 bbr hy2 --help。" >&2; return 1 ;;
+        esac
+    done
+    if (( json )) && [[ -n "$mode" && "$mode" != --check ]]; then
+        log_error "Hy2 的 --json 仅用于 --check 体检。" >&2
+        return 1
+    fi
+
+    command -v python3 >/dev/null 2>&1 || { log_error "Hy2 工具需要 Python 3。" >&2; return 1; }
+    command -v sha256sum >/dev/null 2>&1 || { log_error "缺少 sha256sum，无法校验 Hy2。" >&2; return 1; }
+    tmp="$(mktemp)" || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    # 校验并执行同一份私有副本，不从 PATH 查找同名命令，不覆盖独立安装。
+    for candidate in "$HY2_STANDALONE" "$HY2_CACHE_DIR/hy2_hop_tool.sh"; do
+        if [[ -f "$candidate" && -r "$candidate" ]] && cp -- "$candidate" "$tmp" && hy2_verified "$tmp"; then
+            bash "$tmp" "$@"
+            return $?
+        fi
+    done
+    fetch_hy2 "$tmp" || return 1
+    # 仅在 root 打开子菜单时缓存。命令行体检和预览不写入持久文件。
+    if (( EUID == 0 && $# == 0 )); then
+        cache_hy2 "$tmp" || log_warn "无法缓存 Hy2 工具，本次使用已校验的临时副本。" >&2
+    fi
+    bash "$tmp" "$@"
+)
+
 # 以 root 运行时不需要 sudo。精简镜像/容器里常常没有安装 sudo，
 # 此时 `sudo xxx` 会以 "command not found" 失败，导致所有 sysctl 写入、
 # modprobe、模块探测被误判为失败（明明权限足够）。
@@ -187,10 +273,12 @@ show_help() {
     echo "  --disable-ipv6             安全禁用 IPv6（含 SSH 防失联检测与可逆状态备份，保留 lo）"
     echo "  --restore-ipv6             恢复禁用前的 IPv6 状态"
     echo "  --check-ports              检查关键端口占用状态"
+    echo "  hy2 [参数]                 3x-ui Hysteria2 端口跳跃管理（也可用 --hy2）"
+    echo "                             体检用 bbr hy2 --check，预览用 bbr hy2 --apply --dry-run"
     echo "  --clean                    清空所有调优配置恢复出厂默认"
     echo "  --mitigate-cve             应用 Dirty Frag 与 CVE-2026-31431 安全缓解 (写入黑名单并卸载高危模块)"
     echo "  --uninstall-kernel         安全卸载 BBRv3 内核并回滚引导"
-    echo "  --uninstall-all            彻底卸载工具与所有网络配置"
+    echo "  --uninstall-all            卸载 bbr 与调优配置，保留 Hy2 转发和服务"
     echo "  --yes, -y                  无人值守自动确认（默认不立即重启）"
     echo "  --no-reboot                安装/卸载内核后不触发重启"
     echo "  --bw=<Mbps> --rtt=<ms>     配合 --tune=smart 指定非交互式带宽与延迟"
@@ -200,6 +288,13 @@ show_help() {
 ARCH="${ARCH:-$(uname -m)}"
 
 if (( ! BBR_SOURCED )); then
+    # 子命令独立解析，避免 --help 被 bbr 截获或体检触发 apt 安装。
+    if [[ "${1:-}" == hy2 || "${1:-}" == --hy2 ]]; then
+        shift
+        run_hy2 "$@"
+        exit $?
+    fi
+
     # 信息类与自更新参数提前处理：不依赖 root 与发行版，支持任意参数顺序（如 --force --update）
     if [[ $# -gt 0 ]]; then
         _early_action=""
@@ -1854,6 +1949,10 @@ disable_ipv6() {
         return 1
     fi
 
+    if [[ -f /etc/hy2-port-hop.conf ]]; then
+        log_warn "检测到 Hy2 端口转发配置。禁用 IPv6 会影响 IPv6 客户端，请用 bbr hy2 --check 核对监听和转发。"
+    fi
+
     local all_val def_val
     all_val="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)"
     def_val="$(sysctl -n net.ipv6.conf.default.disable_ipv6 2>/dev/null || echo 0)"
@@ -2725,6 +2824,7 @@ uninstall_everything() {
     echo -e "  1. 清空所有持久化 sysctl 网络调优参数并重载系统默认值"
     echo -e "  2. 移除系统快捷唤醒指令 ($QUICK_COMMAND_PATH)"
     echo -e "  3. 删除临时下载目录与残留安全配置"
+    echo "  保留独立 hy2 命令及转发规则。如需移除转发，请先运行 bbr hy2 --uninstall。"
     echo -e "--------------------------------------------------------"
     if [[ "${ASSUME_YES:-0}" != "1" ]]; then
         if [[ ! -t 0 ]]; then
@@ -2745,7 +2845,7 @@ uninstall_everything() {
     fi
     $SUDO rm -f "$QUICK_COMMAND_PATH" "$SECURITY_MODPROBE_CONF" "$IPV6_SYSCTL_CONF"
     $SUDO rm -rf /tmp/bbr_kernel_install /tmp/bbr_kernel_install.* /var/lib/bbr-v3-pro
-    log_success "bbr-v3-pro 工具与所有调优配置已彻底卸载完毕，系统已恢复纯净状态。"
+    log_success "已卸载 bbr-v3-pro 并清理本工具的调优配置，未删除 Hy2 转发规则。"
     return 0
 }
 
@@ -2783,11 +2883,12 @@ show_menu() {
         echo -e "  ${BOLD}13.${PLAIN} 安全禁用 IPv6 (含 SSH 防失联检测与可逆备份)"
         echo -e "  ${BOLD}14.${PLAIN} 恢复 IPv6 默认状态"
         echo -e "  ${BOLD}15.${PLAIN} 应用 CVE 安全缓解 (写入 esp4/esp6/rxrpc 黑名单)"
+        echo -e "  ${BOLD}16.${PLAIN} 3x-ui Hysteria2 端口跳跃 (体检 / 双栈转发 / 双向验证)"
         echo -e "  ${BOLD}0.${PLAIN} 退出管理系统"
         echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${PLAIN}"
         echo -e "快捷唤醒指令: ${GREEN}bbr${PLAIN}"
         echo -e "----------------------------------------------------------------"
-        read -r -p "请输入功能编号 [0-15]: " opt
+        read -r -p "请输入功能编号 [0-16]: " opt || return 0
         opt="${opt//[[:space:]]/}"
 
         case "$opt" in
@@ -2812,8 +2913,9 @@ show_menu() {
             13) disable_ipv6 ;;
             14) restore_ipv6 ;;
             15) apply_security_mitigations 1 ;;
+            16) run_hy2 && continue ;;
             0) exit 0 ;;
-            *) log_error "输入无效，请输入 [0-15]！" ;;
+            *) log_error "输入无效，请输入 [0-16]！" ;;
         esac
 
         echo ""

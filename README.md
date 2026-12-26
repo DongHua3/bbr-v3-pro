@@ -7,6 +7,7 @@ Linux 服务器网络调优与 BBRv3 主线内核自动化管理系统。一条�
 - 针对云服务器精简内核：剥离桌面重型 GPU、声卡、摄像头、蓝牙、WiFi 等冗余驱动，内置 WireGuard 模块（`CONFIG_WIREGUARD=m`，无需 DKMS），并完整保留 `linux-headers` 内 `.config`
 - 全链路防变砖保护：容器型 VPS 拦截、UEFI Secure Boot 与 `/boot` 空间预检、云虚拟化配置门禁、GRUB 引导状态备份、Hyper-V `initramfs` 模块核验与失败安全回滚
 - 交互菜单与命令行参数双模式，可对接 Ansible / cloud-init 批量下发
+- 可选的 3x-ui Hysteria2 端口跳跃管理，支持双栈体检、转发预览与双向验证
 - 无广告、无推广外链、无 Emoji
 
 ---
@@ -17,6 +18,7 @@ Linux 服务器网络调优与 BBRv3 主线内核自动化管理系统。一条�
 - [快速开始](#快速开始)
 - [命令速查](#命令速查)
 - [交互菜单](#交互菜单)
+- [Hysteria2 端口跳跃](#hysteria2-端口跳跃)
 - [内核瘦身与防变砖机制](#内核瘦身与防变砖机制)
 - [调优预设怎么选](#调优预设怎么选)
 - [参数与内存策略](#参数与内存策略)
@@ -95,7 +97,7 @@ sudo bash /tmp/bbr.sh --status
 
 ```text
 ==================== BBR 状态与系统体检 ====================
-脚本版本       : 2.3.0
+脚本版本       : 2.4.0
 虚拟化类型     : kvm
 系统内核版本   : 6.1.0-50-amd64
 TCP 拥塞控制   : cubic
@@ -120,7 +122,7 @@ sudo reboot
 重启后确认：
 
 ```bash
-uname -r          # 期望看到 7.3.x-bbrv3 这样的输出
+uname -r          # 期望看到 7.4.0-bbrv3 这样的输出
 ```
 
 **3. 应用调优**
@@ -159,9 +161,10 @@ UDP 套接字缓冲 : 16 MB (AI/Hy2 专属大水管)
 | 亚太低延迟线路 | `--tune=apac` |
 | 安全禁用 / 恢复 IPv6 | `--disable-ipv6` / `--restore-ipv6` |
 | 排查端口占用 | `--check-ports` |
+| 3x-ui Hysteria2 端口跳跃 | `hy2` 或 `hy2 --check` |
 | 清空网络参数 | `--clean` |
 | 卸载自建内核 | `--uninstall-kernel [--yes]` |
-| 彻底卸载工具 | `--uninstall-all [--yes]` |
+| 卸载 bbr，保留 Hy2 转发 | `--uninstall-all [--yes]` |
 | 更新脚本本体 | `--update` |
 | 查看版本 | `--version` |
 | CVE 缓解 | `--mitigate-cve` |
@@ -173,7 +176,7 @@ UDP 套接字缓冲 : 16 MB (AI/Hy2 专属大水管)
 
 ## 交互菜单
 
-输入 `bbr` 打开主菜单，共 15 项，输入编号执行（打开菜单不会静默修改 `/etc/modprobe.d` 黑名单）：
+输入 `bbr` 打开主菜单，共 16 项，输入编号执行（打开菜单不会静默修改 `/etc/modprobe.d` 黑名单）：
 
 | 编号 | 功能 | 说明 |
 |---|---|---|
@@ -192,12 +195,13 @@ UDP 套接字缓冲 : 16 MB (AI/Hy2 专属大水管)
 | 13 | 安全禁用 IPv6 | 含自定义 SSH 端口与双栈防失联检测、可逆状态备份，保留 `lo` 回环口 |
 | 14 | 恢复 IPv6 默认状态 | 还原禁用前保存的 IPv6 快照并清理持久化文件 |
 | 15 | 应用 CVE 安全缓解 | 显式写入 `esp4`/`esp6`/`rxrpc` 黑名单并尝试卸载已加载高危模块 |
+| 16 | 3x-ui Hysteria2 端口跳跃 | 打开 Hy2 子菜单，可体检、配置双栈转发、双向验证或单独卸载转发 |
 | 0 | 退出管理系统 | 退出当前控制台 |
 
 ### 更新与版本
 
 ```bash
-bbr --version        # bbr-v3-pro v2.3.0
+bbr --version        # bbr-v3-pro v2.4.0
 bbr --update         # 把快捷命令更新到最新版
 ```
 
@@ -223,9 +227,30 @@ bbr --update --force
 - Debian 12 上装了 BBRv3 内核之后，`apt full-upgrade` 会照常装上 `6.1.x` 的安全更新，但 GRUB 按版本号排序，`7.x-bbrv3` 排在前面，**重启后 `uname -r` 仍然是自建内核**。发行版的安全通告对你的生效内核不适用。
 - 内核侧 CVE 有两条路：等上游 stable 修好后重新 `--install-kernel`（内核社区通常几天内出修复），或者用 `--mitigate-cve` 在网络层先挡一轮。后者只覆盖它明确列出的那几个 CVE，不是通用防护。
 
-**支持范围。** `patches/` 当前有 7.0 / 7.1 / 7.2 / 7.3 四条，只覆盖 BBRv3 补丁能对齐的版本。上游 stable 换了大版本、对应补丁还没跟上时，构建会回退到旧补丁并打警告（见「补丁来源与升级注意」）。
+**支持范围。** `patches/` 当前覆盖 7.0 至 7.4 五个内核系列。上游 stable 换了大版本、对应补丁还没跟上时，构建会回退到旧补丁并打警告（见「补丁来源与升级注意」）。
 
 > 想让内核自动保持最新，可以自己挂 cron：检查有新 stable 就跑 `--install-kernel` 然后重启。本项目不内置这个动作——自动重装内核并重启的脚本一旦出错就是机器失联，这个决定应该由人来做。
+
+---
+
+## Hysteria2 端口跳跃
+
+已有 3x-ui / Xray Hysteria2 入站时，运行 `sudo bbr hy2` 或在主菜单选择 **16**。在子菜单输入 `0` 返回。只使用此功能无需安装 BBRv3 内核。BBR 控制 TCP 拥塞，Hysteria2 使用 UDP/QUIC，两者可以独立管理。
+
+```bash
+sudo bbr hy2 --check                   # 查看入站、监听和转发现状
+sudo bbr hy2 --check --json            # 输出脱敏 JSON
+sudo bbr hy2 --apply --dry-run         # 先预览，不写转发规则
+sudo bbr hy2 --help                    # 查看 Hy2 参数
+```
+
+核对计划后执行 `sudo bbr hy2 --apply` 写入转发规则。让客户端产生流量，再用 `sudo bbr hy2 --monitor` 验证双向流量，按 Ctrl+C 停止。
+
+有多个入站时，用 `--main-port` 选择一个，例如 `sudo bbr hy2 --apply --main-port 8443 --hop-ports 47000-50000 --dry-run`。若要按所有已配置的入站重建规则，先用 `sudo bbr hy2 --apply --all --dry-run` 核对完整计划。确认云端安全组允许相应的 UDP 端口，并检查 IPv6 监听是否符合预期。
+
+- **安装与更新**　`hy2` 或 `--hy2` 必须放在 `bbr` 后的第一位。工具需要 Python 3 标准库，写入转发规则需要 root、systemd 和对应协议族的 iptables NAT 支持。原有独立命令 `hy2` 不会被覆盖。
+- **版本与缓存**　集成版锁定 [3x-ui-hy2-hop 的 a5fb38d](https://github.com/DongHua3/3x-ui-hy2-hop/blob/a5fb38dcb90c361ea7b34bf1e0326a371c9c05a2/hy2_hop_tool.sh)。依次校验 `/usr/local/sbin/hy2` 和 `/var/lib/bbr-v3-pro/hy2_hop_tool.sh`，都不匹配时才从 GitHub 获取。仅执行 SHA-256 匹配的副本。以 root 打开 Hy2 子菜单会缓存新下载的脚本，带参数运行时不写缓存。内置版本随 `bbr --update` 更新。
+- **配置与卸载**　两种入口共用 `/etc/hy2-port-hop.conf` 和 `hy2-port-hop.service`。使用其中一个入口修改转发，另一个入口也会看到变化。`bbr --clean` 和 `bbr --uninstall-all` 均保留 Hy2 转发。要清理转发和服务，可在卸载 bbr 前先运行 `sudo bbr hy2 --uninstall --dry-run`，确认后再去掉 `--dry-run`。
 
 ---
 
@@ -432,7 +457,7 @@ sudo bash /tmp/bbr.sh --tune=smart
 | 抗晚高峰抖动 | 先 `--apply-bbr`，再进菜单选第 4 项切 CAKE |
 | 排查端口冲突 | `sudo bash /tmp/bbr.sh --check-ports` |
 | 只清空网络参数（保留内核与工具） | `sudo bash /tmp/bbr.sh --clean` |
-| 彻底卸载工具与所有配置 | `sudo bash /tmp/bbr.sh --uninstall-all` |
+| 卸载 bbr 与调优配置，保留 Hy2 转发 | `sudo bash /tmp/bbr.sh --uninstall-all` |
 
 ---
 
@@ -537,7 +562,7 @@ make bindeb-pkg -j$(nproc) LOCALVERSION=-bbrv3 KDEB_COMPRESS=gzip skipdbg=true
 
 ### 补丁来源与升级注意
 
-`patches/` 中的 BBRv3 代码源自 Google 的 BBR 团队，官方发布在 [google/bbr](https://github.com/google/bbr) 的 `v3` 分支（GPLv2 / BSD 双许可）。Google 给出的是整棵内核源码树而非 `.patch`，本项目把它整理成可直接 `git apply` 的补丁，并按内核大版本逐个对齐上下文（7.0 / 7.1 / 7.2 / 7.3）。
+`patches/` 中的 BBRv3 代码源自 Google 的 BBR 团队，官方发布在 [google/bbr](https://github.com/google/bbr) 的 `v3` 分支（GPLv2 / BSD 双许可）。Google 给出的是整棵内核源码树而非 `.patch`，本项目把它整理成可直接 `git apply` 的补丁，并按内核大版本逐个对齐上下文（7.0 至 7.4）。
 
 Linux 7.x 主线已内置 `tcp_ecn_mode_any()` 与 `.cwnd_event_tx_start`，补丁将其余 Google BBRv3 状态机、ECN 扩展、`struct tcp_skb_cb` 与 `rate_sample` 字段精确对齐到对应主线版本。因此**升级内核大版本时补丁仍需重新对齐**，不能直接复用。若 `patches/bbrv3-linux-<新版本>.patch` 不存在，脚本会回退到版本号最大的旧补丁并打印提示，但上下文是否仍然吻合并无保证。
 
@@ -628,7 +653,7 @@ bbr-v3-pro/
 ├── .github/workflows/
 │   ├── build.yml                 # 云端构建与基线回写工作流
 │   └── lint.yml                  # 静态语法与格式检查
-├── patches/                      # BBRv3 主线内核移植补丁 (7.0 / 7.1 / 7.2 / 7.3)
+├── patches/                      # BBRv3 主线内核移植补丁 (7.0 至 7.4)
 ├── scripts/
 │   ├── apply-bbrv3-port.sh           # 补丁版本排序 (sort -V) 与模糊匹配兜底
 │   ├── kernel-source.sh              # 上游内核精确标签解析、SHA 校验与多源回退
@@ -638,7 +663,7 @@ bbr-v3-pro/
 ├── arm64.config                      # ARM64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── x86-64.config                     # x86_64 内核配置 (含 12 项 Hyper-V 驱动)
 ├── cve_2026_31431_detector.py        # 运行态 CVE 检测脚本 (防主动装载 / 支持 --json)
-├── install.sh                        # 核心管理脚本 (v2.3.0)
+├── install.sh                        # 核心管理脚本 (v2.4.0)
 ├── LICENSE                       # MIT 开源协议
 └── README.md                     # 完整技术手册与使用指南
 ```
