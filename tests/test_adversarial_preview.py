@@ -177,10 +177,8 @@ class TestPatchSortingAdversarial:
             (test_repo / "Makefile").write_text(makefile_content)
 
             res = run_bash_script(target_script, cwd=test_repo)
-            assert res.returncode != 0
-            # Under set -e / pipefail or explicit check, must fail gracefully
-            assert res.returncode in (1, 2)
-
+            assert res.returncode == 1
+            assert "BBRv3 patch not found" in res.stderr
 
 # ==============================================================================
 # 2. Adversarial prepare-kernel-config.sh Stress Tests
@@ -437,7 +435,7 @@ class TestBuildWorkflowAdversarial:
         push_lines = [line.strip() for line in job_content.splitlines() if "git push" in line]
         assert len(push_lines) > 0, "Must contain git push"
         for line in push_lines:
-            assert 'HEAD:${{ github.ref_name }}' in line or '${{ github.ref_name }}' in line, (
+            assert 'HEAD:refs/heads/$GITHUB_REF_NAME' in line, (
                 f"Unsafe push command found: {line}"
             )
 
@@ -637,7 +635,9 @@ class TestBuildWorkflowDAGAndMatrix:
         jobs = build_workflow_yaml["jobs"]
         assert jobs["preflight"].get("permissions") == {"contents": "read"}
         assert jobs["cleanup"].get("permissions") == {"actions": "write"}
-        assert jobs["build"].get("permissions") == {"contents": "write"}
+        assert jobs["build"].get("permissions") == {"contents": "read"}
+        assert jobs["validate"]["permissions"] == {"contents": "read"}
+        assert jobs["publish"]["permissions"]["contents"] == "write"
         assert jobs["update-config-baseline"].get("permissions") == {"contents": "write"}
         assert jobs["notify-failure"].get("permissions") == {"issues": "write"}
 
@@ -693,7 +693,9 @@ class TestBuildWorkflowDAGAndMatrix:
 
         # update-config-baseline needs [preflight, build]
         baseline_needs = jobs["update-config-baseline"].get("needs")
-        assert "preflight" in baseline_needs and "build" in baseline_needs
+        assert set(baseline_needs) == {"preflight", "build", "publish"}
+        assert set(jobs["validate"]["needs"]) == {"preflight", "build"}
+        assert "validate" in jobs["publish"]["needs"]
         assert "build_needed == 'true'" in jobs["update-config-baseline"].get("if", "")
         assert "build.result == 'success'" in jobs["update-config-baseline"].get("if", "")
 
@@ -707,7 +709,7 @@ class TestBuildWorkflowDAGAndMatrix:
         assert ("arm64", "standard") in legs
 
         # Check runner types
-        assert legs[("x86_64", "standard")]["runs_on"] == "ubuntu-latest"
+        assert legs[("x86_64", "standard")]["runs_on"] == "ubuntu-24.04"
         assert legs[("arm64", "standard")]["runs_on"] == "ubuntu-24.04-arm"
 
         # Check localversion tags

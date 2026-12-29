@@ -9,6 +9,7 @@ CVE-2026-31431 风险面检测脚本（仅检测，不利用）
 2) Dirty Frag 风险面（ESP/RXRPC 相关模块与配置）
 """
 
+import argparse
 import gzip
 import json
 import os
@@ -191,9 +192,7 @@ def find_rule_sources(text: str, rules: Sequence[str]) -> List[str]:
     return sources
 
 
-def main(json_output: bool = False) -> None:
-    if "--json" in sys.argv[1:]:
-        json_output = True
+def main(json_output: bool = False, strict: bool = False) -> int:
     kernel = get_kernel_release()
     cfg = read_kernel_config(kernel)
     aead_cfg = parse_aead_config(cfg)
@@ -317,6 +316,13 @@ def main(json_output: bool = False) -> None:
         )
     )
 
+    code = 0
+    if strict:
+        if cve_high_risk or dirtyfrag_high_risk:
+            code = 2
+        elif not (cve_reduced and dirtyfrag_reduced):
+            code = 3
+
     if json_output:
         report = {
             "kernel": kernel,
@@ -343,7 +349,7 @@ def main(json_output: bool = False) -> None:
             },
         }
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return
+        return code
 
     if cve_high_risk:
         print("[!] 检测到高风险暴露面。")
@@ -362,6 +368,26 @@ def main(json_output: bool = False) -> None:
     else:
         print("[?] Dirty Frag 结果不确定，请继续核对内核补丁级别。")
 
+    return code
+
+
+class DetectorParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: {message}\n")
+
+
+def cli(argv=None) -> int:
+    parser = DetectorParser(description="检查内核风险面和缓解状态", allow_abbrev=False)
+    parser.add_argument("--json", action="store_true", help="仅在标准输出打印 JSON")
+    parser.add_argument("--strict", action="store_true", help="高风险返回 2，结果不确定返回 3")
+    args = parser.parse_args(argv)
+    try:
+        return main(json_output=args.json, strict=args.strict)
+    except Exception as exc:
+        print(f"检测失败：{exc}", file=sys.stderr)
+        return 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(cli())

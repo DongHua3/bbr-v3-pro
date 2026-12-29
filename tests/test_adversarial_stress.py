@@ -830,7 +830,9 @@ class TestAbsorbedUpstreamAndOptimizationFeatures:
         mkdir -p "$TMP/bin"
         QUICK_COMMAND_PATH="$TMP/bin/bbr"
         echo "#!/usr/bin/env bash" > "$QUICK_COMMAND_PATH"
-        echo "old" >> "$QUICK_COMMAND_PATH"
+        echo 'BBR_SCRIPT_VERSION="2.0.0"' >> "$QUICK_COMMAND_PATH"
+        echo 'QUICK_COMMAND_PATH=/usr/local/bin/bbr' >> "$QUICK_COMMAND_PATH"
+        echo 'UPSTREAM_REPO="DongHua3/bbr-v3-pro"' >> "$QUICK_COMMAND_PATH"
         old_inode="$(ls -i "$QUICK_COMMAND_PATH" | awk '{{print $1}}')"
 
         curl() {{
@@ -844,6 +846,7 @@ class TestAbsorbedUpstreamAndOptimizationFeatures:
             cat << 'EOF' > "$out"
 #!/usr/bin/env bash
 BBR_SCRIPT_VERSION="9.9.9"
+UPSTREAM_REPO="DongHua3/bbr-v3-pro"
 QUICK_COMMAND_PATH="/usr/local/bin/bbr"
 EOF
         }}

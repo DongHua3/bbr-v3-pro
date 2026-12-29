@@ -6,6 +6,7 @@ Executes all opaque-box requirements-driven tests across:
 - R1: CI/CD Pipeline & Build Scripts (test_r1_cicd_build.py)
 - R2: Kernel Configurations & Hyper-V Support (test_r2_hyperv_config.py)
 - R3: CVE-2026-31431 & Dirty Frag Detection Engine (test_r3_cve_detector.py)
+- Hy2: Hysteria2 integration (test_hy2_integration.py)
 - R4: install.sh Management Script & Network Tuning (test_r4_install_script.py)
 
 Organizes execution and reports along the 4-Tier Methodology:
@@ -16,11 +17,11 @@ Organizes execution and reports along the 4-Tier Methodology:
 """
 
 import argparse
-import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 import pytest
 
 
@@ -33,70 +34,70 @@ def get_test_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-class E2ECollectorPlugin:
-    """Pytest plugin to capture structured test results by requirement and tier."""
+SUITES = {
+    "r1": ("test_r1_cicd_build.py", "R1 (CI/CD & Build)"),
+    "r2": ("test_r2_hyperv_config.py", "R2 (Hyper-V Config)"),
+    "r3": ("test_r3_cve_detector.py", "R3 (CVE Detector)"),
+    "r4": ("test_r4_install_script.py", "R4 (Install Script)"),
+    "hy2": ("test_hy2_integration.py", "Hy2 (Integration)"),
+}
+HY2_TIERS = {
+    "test_standalone_passthrough_and_exit_status": "1",
+    "test_unverified_copies_never_run": "2",
+    "test_ambiguous_actions_rejected_before_download": "2",
+    "test_pinned_api_fallback_and_json": "3",
+    "test_cache_and_menu_return": "4",
+}
 
-    def __init__(self):
-        self.results = []
+
+def classify(nodeid):
+    file, *_, name = nodeid.split("::")
+    file = Path(file).name
+    req = next((label for path, label in SUITES.values() if file == path), "Other")
+    match = re.search(r"_t([1-4])_", name)
+    tier = match[1] if match else HY2_TIERS.get(name.split("[")[0])
+    return req, tier, file, name
+
+
+class E2ECollectorPlugin:
+    def __init__(self, tier=None):
+        self.tier = tier
+        self.cases = {}
+
+    def pytest_collection_modifyitems(self, config, items):
+        if self.tier:
+            excluded = [item for item in items if classify(item.nodeid)[1] != self.tier]
+            items[:] = [item for item in items if classify(item.nodeid)[1] == self.tier]
+            config.hook.pytest_deselected(items=excluded)
+
+    def pytest_collection_finish(self, session):
+        for item in session.items:
+            req, tier, file, name = classify(item.nodeid)
+            self.cases[item.nodeid] = dict(requirement=req, tier="Tier " + (tier or "?"),
+                                            file=file, name=name, status="NOT RUN", failure="")
 
     def pytest_runtest_logreport(self, report):
-        if report.when == "call":
-            # Extract requirement (R1, R2, R3, R4) and Tier (T1, T2, T3, T4) from test name
-            test_name = report.nodeid.split("::")[-1]
-            file_name = report.nodeid.split("::")[0].split("/")[-1].split("\\")[-1]
-            
-            req = "Unknown"
-            if "r1" in file_name or "r1" in test_name:
-                req = "R1 (CI/CD & Build)"
-            elif "r2" in file_name or "r2" in test_name:
-                req = "R2 (Hyper-V Config)"
-            elif "r3" in file_name or "r3" in test_name:
-                req = "R3 (CVE Detector)"
-            elif "r4" in file_name or "r4" in test_name:
-                req = "R4 (Install Script)"
+        case = self.cases[report.nodeid]
+        if report.failed:
+            case.update(status="FAILED", failure=str(report.longrepr))
+        elif case["status"] != "FAILED":
+            if report.skipped:
+                case["status"] = "SKIPPED"
+            elif report.when == "call":
+                case["status"] = "PASSED"
 
-            tier = "Tier 1"
-            if "_t1_" in test_name:
-                tier = "Tier 1 (Feature Coverage)"
-            elif "_t2_" in test_name:
-                tier = "Tier 2 (Boundary & Corner)"
-            elif "_t3_" in test_name:
-                tier = "Tier 3 (Cross-Feature)"
-            elif "_t4_" in test_name:
-                tier = "Tier 4 (Real-World)"
-
-            status = "PASSED" if report.passed else ("SKIPPED" if report.skipped else "FAILED")
-            duration = report.duration
-            failure_msg = ""
-            if report.failed and report.longrepr:
-                failure_msg = str(report.longrepr)
-
-            self.results.append({
-                "nodeid": report.nodeid,
-                "name": test_name,
-                "file": file_name,
-                "requirement": req,
-                "tier": tier,
-                "status": status,
-                "duration": duration,
-                "failure": failure_msg,
-            })
+    @property
+    def results(self):
+        return list(self.cases.values())
 
 
 def print_matrix(results: List[Dict]):
-    """Print ASCII summary matrix grouped by Requirement and Tier."""
-    requirements = [
-        "R1 (CI/CD & Build)",
-        "R2 (Hyper-V Config)",
-        "R3 (CVE Detector)",
-        "R4 (Install Script)",
-    ]
-    tiers = [
-        "Tier 1 (Feature Coverage)",
-        "Tier 2 (Boundary & Corner)",
-        "Tier 3 (Cross-Feature)",
-        "Tier 4 (Real-World)",
-    ]
+    requirements = [label for _, label in SUITES.values()]
+    tiers = [f"Tier {n}" for n in range(1, 5)]
+    if any(r["tier"] == "Tier ?" for r in results):
+        tiers.append("Tier ?")
+    if any(r["requirement"] == "Other" for r in results):
+        requirements.append("Other")
 
     header = f"{'Requirement':<24} | " + " | ".join(f"{t.split()[0]+' '+t.split()[1]:<14}" for t in tiers) + " | Total"
     divider = "-" * len(header)
@@ -107,7 +108,6 @@ def print_matrix(results: List[Dict]):
     print(divider)
 
     total_passed = 0
-    total_failed = 0
     total_tests = 0
 
     for req in requirements:
@@ -130,7 +130,9 @@ def print_matrix(results: List[Dict]):
         total_passed += req_passed
         total_tests += req_total
 
-    total_failed = total_tests - total_passed
+    counts = {s: sum(r["status"] == s for r in results) for s in ("FAILED", "SKIPPED", "NOT RUN")}
+    print(f"Selected {total_tests}, passed {total_passed}, failed {counts['FAILED']}, "
+          f"skipped {counts['SKIPPED']}, not run {counts['NOT RUN']}")
     print(divider)
     print(f"{'OVERALL TOTALS':<24} | {'':<14} | {'':<14} | {'':<14} | {'':<14} | {total_passed}/{total_tests} passed")
     print("=" * len(header) + "\n")
@@ -140,7 +142,8 @@ def print_failure_details(results: List[Dict]):
     """Print detailed escalation messages for failing tests."""
     failures = [r for r in results if r["status"] == "FAILED"]
     if not failures:
-        print("[+] 100% of tested requirements passed cleanly!")
+        if results and all(r["status"] == "PASSED" for r in results):
+            print("[+] All selected cases passed.")
         return
 
     print("\n" + "!" * 80)
@@ -159,36 +162,24 @@ def print_failure_details(results: List[Dict]):
 def main():
     parser = argparse.ArgumentParser(description="Run all bbr-v3-pro E2E tests.")
     parser.add_argument("--tier", choices=["1", "2", "3", "4"], help="Filter by tier number")
-    parser.add_argument("--req", choices=["r1", "r2", "r3", "r4"], help="Filter by requirement (r1-r4)")
+    parser.add_argument("--req", choices=list(SUITES), help="Filter by requirement or hy2")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose test execution output")
     parser.add_argument("-k", help="Pytest keyword expression")
     args = parser.parse_args()
 
     test_dir = get_test_dir()
     
-    # Target test files
-    files = [
-        test_dir / "test_r1_cicd_build.py",
-        test_dir / "test_r2_hyperv_config.py",
-        test_dir / "test_r3_cve_detector.py",
-        test_dir / "test_r4_install_script.py",
-    ]
-
-    if args.req:
-        files = [f for f in files if f"_{args.req.lower()}_" in f.name]
-
+    files = [test_dir / file for key, (file, _) in SUITES.items() if not args.req or key == args.req]
     pytest_args = [str(f) for f in files]
     if args.verbose:
         pytest_args.append("-v")
     else:
         pytest_args.append("-q")
 
-    if args.tier:
-        pytest_args.extend(["-k", f"_t{args.tier}_"])
-    elif args.k:
+    if args.k:
         pytest_args.extend(["-k", args.k])
 
-    plugin = E2ECollectorPlugin()
+    plugin = E2ECollectorPlugin(args.tier)
     start_time = time.time()
     exit_code = pytest.main(pytest_args, plugins=[plugin])
     elapsed = time.time() - start_time

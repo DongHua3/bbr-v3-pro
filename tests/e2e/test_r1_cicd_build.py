@@ -93,17 +93,8 @@ def test_r1_t1_build_workflow_detached_head_push(build_workflow_path: Path):
     assert "update-config-baseline:" in content, "update-config-baseline job not found"
     job_section = content.split("update-config-baseline:")[1]
     
-    # Assert that git push specifies the destination branch (HEAD:${{ github.ref_name }})
-    # or checkout uses ref: ${{ github.ref_name }}
-    safe_push_pattern = (
-        r'git push origin ["\']?HEAD:\${{\s*github\.ref_name\s*}}["\']?'
-        r'|ref:\s*\${{\s*github\.ref_name\s*}}'
-        r'|git push origin ["\']?\${{\s*github\.ref_name\s*}}["\']?'
-    )
-    assert re.search(safe_push_pattern, job_section), (
-        "update-config-baseline must safely push to github.ref_name branch "
-        "to prevent fatal: 'You are not currently on a branch' in detached HEAD"
-    )
+    assert 'git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"' in job_section
+    assert job_section.index("git fetch origin") < job_section.index('release.py" baseline')
     # Ensure plain bare 'git push' without refspec is not used alone
     assert not re.search(r'^\s*git push\s*$', job_section, re.MULTILINE), (
         "Raw 'git push' alone without refspec is forbidden in update-config-baseline"
@@ -128,7 +119,7 @@ def test_r1_t1_apply_bbrv3_port_version_sort_happy_path(repo_root: Path):
     content = script.read_text(encoding="utf-8")
     
     # Must use clean sort -V, avoiding -t- -k3
-    assert "sort -V" in content, "apply-bbrv3-port.sh must use 'sort -V' for patch version sorting"
+    assert "sort -zV" in content, "apply-bbrv3-port.sh must use 'sort -V' for patch version sorting"
     assert "-t- -k3" not in content, (
         "apply-bbrv3-port.sh must not use fragile '-t- -k3' which breaks when directories contain hyphens"
     )
@@ -303,13 +294,18 @@ def test_r1_t2_verify_only_has_no_release_side_effects(build_workflow_yaml, repo
     jobs = workflow["jobs"]
     for job in ["notify-failure", "update-config-baseline", "cleanup"]:
         assert "!inputs.verify_only" in jobs[job]["if"]
-    steps = jobs["build"]["steps"]
+    assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert "publish" in jobs["update-config-baseline"]["needs"]
+    assert "needs.publish.result == 'success'" in jobs["update-config-baseline"]["if"]
+    assert "needs.validate.outputs.eligible == 'true'" in jobs["publish"]["if"]
+    assert "!inputs.verify_only" in jobs["publish"]["if"]
+    steps = jobs["publish"]["steps"]
     publish = next(i for i, s in enumerate(steps) if "action-gh-release" in s.get("uses", ""))
-    marker = next(i for i, s in enumerate(steps) if "touch " in s.get("run", "") and "publish-markers" in s["run"])
+    marker = next(i for i, s in enumerate(steps) if "mkdir publish-markers" in s.get("run", ""))
     assert marker > publish
-    for s in steps:
-        if "PUBLISH_NEEDED" in str(s) or "action-gh-release" in s.get("uses", ""):
-            assert "!inputs.verify_only" in s["if"]
+    proof = steps[marker]["run"]
+    assert proof.index("--expected candidate") < proof.index("mkdir publish-markers")
+    assert not any("action-gh-release" in str(step) for step in jobs["build"]["steps"])
     lint = load_yaml_file(repo_root / ".github/workflows/lint.yml")
     assert lint["permissions"] == {"contents": "read"}
 
@@ -330,3 +326,119 @@ def test_r1_t2_preflight_truth_table(build_workflow_yaml, result, needed, commit
         key, op, value = match.groups()
         values.append((fields[key] == value) == (op == "=="))
     assert all(values) is run
+
+
+@pytest.mark.parametrize("series,exact,fuzz,expected", [
+    ("1", "1", "0", True), ("0", "1", "0", False),
+    ("1", "0", "1", False), ("1", "1", "1", False),
+])
+def test_r1_t2_patch_gate(series, exact, fuzz, expected):
+    from scripts.release import eligible
+    sha = "7" * 40
+    info = dict(KERNEL_COMMIT=sha, PATCH_SERIES_MATCH=series, PATCH_EXACT=exact,
+                PATCH_APPLIED_WITH_FUZZ=fuzz)
+    assert eligible(info, sha) is expected
+    assert not eligible(info, "8" * 40)
+
+
+@pytest.mark.parametrize("old,new,proof,allowed", [
+    ("7.3.9", "7.3.10", True, True), ("7.3.10", "7.3.9", True, False),
+    ("7.4.0", "7.3.10", True, False), ("unknown", "7.4.0", True, False),
+    ("7.3.10", "7.4.0", False, False), ("7.3.10", "7.4.0", True, True),
+])
+def test_r1_t3_config_baseline_per_arch(tmp_path, old, new, proof, allowed):
+    from scripts.release import digest, update
+    data, markers = tmp_path / "artifacts", tmp_path / "markers"
+    markers.mkdir()
+    for arch, target in (("arm64", "arm64.config"), ("x86_64", "x86-64.config")):
+        def config(version):
+            return f"# Linux/{arch} {version} Kernel Configuration\n"
+        tag = f"{arch}-{new}"
+        (tmp_path / target).write_text(config(old))
+        candidate = data / ("candidate-" + tag) / (tag + ".config")
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text(config(new))
+        if proof:
+            value = digest(candidate) if arch == "arm64" else "incorrect"
+            (markers / (arch + "-standard")).write_text(value)
+    update(data, markers, new, tmp_path)
+    assert old in (tmp_path / "x86-64.config").read_text()
+    assert (new if allowed else old) in (tmp_path / "arm64.config").read_text()
+
+
+def test_r1_t2_mismatched_release_artifacts():
+    from scripts.release import package_names
+    tag = "x86_64-7.4.0"
+    packages = [f"linux-{kind}-7.4.0-bbrv3_7.4.0-9_amd64.deb" for kind in ("image", "headers")]
+    assert package_names(tag, packages + ["linux-libc-dev.deb"]) == packages
+    for names in [[], packages[:1], packages * 2, [packages[0], packages[1].replace("-9_", "-10_")],
+                  [name.replace("amd64", "arm64") for name in packages]]:
+        with pytest.raises(ValueError):
+            package_names(tag, names)
+
+
+def test_r1_t3_no_unverified_assets_in_installation(repo_root):
+    content = (repo_root / "install.sh").read_text(encoding="utf-8")
+    install = content.split("install_bbrv3_kernel() {", 1)[1].split("uninstall_bbrv3_kernel() {", 1)[0]
+    assert 'dpkg -i "$img_deb" "$hdr_deb"' in install
+    assert "assert_compatible_dkms" not in install
+    assert install.index("validate_kernel_packages") < install.index("dpkg -i")
+    assert "linux-*.deb" not in install
+
+
+def test_r1_t3_dual_arch_release_gate(tmp_path, monkeypatch, capsys):
+    """Use real deb metadata and checksums for both candidates, without publishing."""
+    import subprocess
+    import sys
+    from scripts import release
+
+    if not shutil.which("dpkg-deb"):
+        pytest.skip("requires dpkg-deb")
+    monkeypatch.chdir(tmp_path)
+    sha = "7" * 40
+    monkeypatch.setattr(sys, "argv", ["release.py", "gate", "7.4.0", "--commit", sha])
+
+    def sign(directory):
+        files = sorted(f for f in directory.iterdir() if f.name != "SHA256SUMS")
+        (directory / "SHA256SUMS").write_text("".join(f"{release.digest(f)}  {f.name}\n" for f in files))
+
+    for arch, (machine, _) in release.ARCHES.items():
+        tag = f"{arch}-7.4.0"
+        directory = tmp_path / "artifacts" / f"candidate-{tag}"
+        directory.mkdir(parents=True)
+        for kind in ("image", "headers"):
+            pkg = f"linux-{kind}-7.4.0-bbrv3"
+            tree = tmp_path / machine / kind
+            (tree / "DEBIAN").mkdir(parents=True)
+            (tree / "DEBIAN/control").write_text(
+                f"Package: {pkg}\nVersion: 7.4.0-1\nArchitecture: {machine}\n"
+                "Maintainer: Test <test@example.invalid>\nDescription: test\n")
+            subprocess.run(["dpkg-deb", "--build", tree, directory / f"{pkg}_7.4.0-1_{machine}.deb"],
+                           check=True, capture_output=True)
+        (directory / f"{tag}.config").write_text(f"# Linux/{arch} 7.4.0 Kernel Configuration\n")
+        proof = directory / "build-info.txt"
+        original = (f"ARCH={arch}\nKERNEL_VERSION=7.4.0\nKERNEL_COMMIT={sha}\nPROJECT_COMMIT={sha}\n"
+                    f"PATCH_SHA256={'e'*64}\nCOMPILED=1\nPATCH_SERIES_MATCH=1\n"
+                    "PATCH_EXACT=1\nPATCH_APPLIED_WITH_FUZZ=0\n")
+        proof.write_text(original)
+        sign(directory)
+        if arch == "x86_64":
+            with pytest.raises(FileNotFoundError):
+                release.main()
+    assert release.main() == 0
+    assert capsys.readouterr().out.strip() == "eligible=true"
+    proof.write_text(original.replace("PATCH_EXACT=1", "PATCH_EXACT=0"))
+    with pytest.raises(ValueError, match="corrupt"):
+        release.main()
+    sign(directory)
+    assert release.main() == 0
+    assert capsys.readouterr().out.strip() == "eligible=false"
+    proof.write_text(original.replace("e"*64, "a"*64))
+    sign(directory)
+    with pytest.raises(ValueError, match="PATCH_SHA256"):
+        release.main()
+    proof.write_text(original)
+    sign(directory)
+    (directory / "unrelated.deb").write_text("extra")
+    with pytest.raises(ValueError, match="unexpected asset"):
+        release.main()

@@ -534,26 +534,18 @@ def test_r4_t2_m2_m3_self_update_checksum_and_release_selection(install_script_p
     self_update 0 >/dev/null 2>&1 && exit 1
     GITHUB_REPO="DongHua3/bbr-v3-pro"
 
-    # 2. fetch_kernel_assets fails closed without SHA256SUMS, succeeds with ALLOW_UNVERIFIED=1
+    # 2. verify_kernel_asset fails closed without SHA256SUMS, succeeds with ALLOW_UNVERIFIED=1
     WORKDIR='{tmp_posix}/assets'
     mkdir -p "$WORKDIR"
-    wget() {{
-        local url="" dest=""
-        while (( $# > 0 )); do
-            case "$1" in
-                -P) dest="$2"; shift 2 ;;
-                -*) shift ;;
-                *) url="$1"; shift ;;
-            esac
-        done
-        echo "dummy-deb" > "$dest/$(basename "$url")"
-    }}
+    echo dummy-deb > "$WORKDIR/image.deb"
     ALLOW_UNVERIFIED=0
-    fetch_kernel_assets "https://example.com/linux-image-7.3.1-bbrv3.deb" "$WORKDIR" && exit 2
+    verify_kernel_asset "$WORKDIR" image.deb image && exit 2
     ALLOW_UNVERIFIED=1
-    fetch_kernel_assets "https://example.com/linux-image-7.3.1-bbrv3.deb" "$WORKDIR" || exit 3
+    verify_kernel_asset "$WORKDIR" image.deb image || exit 3
+    printf '%064d  image.deb\\n' 0 > "$WORKDIR/SHA256SUMS"
+    verify_kernel_asset "$WORKDIR" image.deb image && exit 5
 
-    # 3. select_release_tag_from_json ignores draft/prerelease and sorts by semver, not published_at
+    # 3) select_release_tag_from_json ignores draft/prerelease and sorts by semver, not published_at
     if command -v jq >/dev/null 2>&1; then
         JSON='[
           {{"tag_name":"x86_64-7.3.10","draft":false,"prerelease":false,"published_at":"2026-12-01T00:00:00Z"}},
@@ -929,6 +921,201 @@ if ln -s "$PWD/state/user.txt" bin/bbr 2>/dev/null && [[ -L bin/bbr ]]; then
     [[ -f state/user.txt ]]
 fi
 :
+""")
+
+
+def test_r4_t2_update_yes_cli(install_script_path):
+    result = run_bash_cmd("set -eu\nscript='" + to_posix_path(install_script_path) + "'\n" + r"""
+cd "$BBR_TEST_ROOT"
+sudo() { printf '%s\n' "$*" >>invoked; }
+flock() { :; }
+curl() {
+    echo "$*" >>invoked
+    while (( $# )); do
+        if [[ $1 == -o ]]; then cp "$script" "$2"; return; fi
+        shift
+    done
+    return 1
+}
+export script
+export -f sudo flock curl
+bash "$script" --update --yes
+bash "$script" -y --update --force
+[[ $(wc -l <invoked) == 2 ]]
+if (( EUID == 0 )); then cmp "$script" "$QUICK_COMMAND_PATH"; fi
+for arg in --status --install-kernel --version --help --unknown; do
+    bash "$script" --update -y "$arg" && exit 2
+done
+[[ $(wc -l <invoked) == 2 ]]
+""")
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+
+
+def test_r4_t2_active_algorithm_only(install_script_path):
+    run_installer_case(install_script_path, r"""
+sysctl() {
+    case "$2" in
+        net.ipv4.tcp_congestion_control) echo "$algo" ;;
+        net.core.default_qdisc) echo fq ;;
+        *) echo 100 ;;
+    esac
+}
+bbr_is_v3() { return 0; }
+current_effective_qdisc() { echo fq; }
+security_mitigation_status() { return 1; }
+detect_virtualization_type() { echo kvm; }
+is_container_vps() { return 1; }
+algo=cubic
+get_network_metrics
+[[ $METRIC_ALGO_DISPLAY == cubic ]]
+algo=bbr
+get_network_metrics
+[[ $METRIC_ALGO_DISPLAY == 'bbr (v3)' ]]
+""")
+
+
+def test_r4_t2_quick_command_validation_and_failure(install_script_path):
+    run_installer_case(install_script_path, r"""
+QUICK_COMMAND_PATH=$PWD/missing/dir/bbr
+candidate() {
+    printf '%s\n' '#!/bin/bash' "BBR_SCRIPT_VERSION=\"$1\"" 'QUICK_COMMAND_PATH=/test' \
+        'UPSTREAM_REPO="DongHua3/bbr-v3-pro"' >source.sh
+}
+candidate 9.1.0
+stage_quick_command source.sh 0
+cp "$QUICK_COMMAND_PATH" saved
+stage_quick_command source.sh 0 && exit 2
+candidate 8.0.0
+stage_quick_command source.sh 0 && exit 3
+echo 'if then' >>source.sh
+stage_quick_command source.sh 1 && exit 4
+candidate invalid
+stage_quick_command source.sh 1 && exit 5
+candidate 10.0.0
+echo 'UPSTREAM_REPO=other' >source.sh
+stage_quick_command source.sh 1 && exit 6
+candidate 10.0.0
+mv() { return 1; }
+stage_quick_command source.sh 1 && exit 7
+cmp saved "$QUICK_COMMAND_PATH"
+! compgen -G 'missing/dir/.bbr.update.*' || exit 8
+unset -f mv
+curl() {
+    [[ "$*" == *"--proto =https --proto-redir =https --connect-timeout 8 --max-time 30"* ]] || exit 9
+    return 28
+}
+self_update 1 && exit 10
+cmp saved "$QUICK_COMMAND_PATH"
+candidate 8.0.0
+stage_quick_command source.sh 1
+cmp source.sh "$QUICK_COMMAND_PATH"
+""")
+
+
+def test_r4_t2_authenticated_asset_redirect(install_script_path):
+    run_installer_case(install_script_path, r"""
+GITHUB_API_TOKEN="test-token"
+api=https://api.github.com/repos/o/r/releases/assets/123
+curl() {
+    local dest=""
+    echo "$*" >>calls
+    [[ "$*" != *test-token* && "$*" == *'--proto =https --proto-redir =https'* ]] || return 1
+    while (( $# > 1 )); do
+        if [[ $1 == -o ]]; then dest=$2; shift; fi
+        shift
+    done
+    if [[ $1 == "$api" ]]; then
+        [[ $(cat) == 'Authorization: Bearer test-token' ]] || return 1
+        case $reply in
+            direct) echo payload >"$dest"; printf '200 ' ;;
+            redirect) echo '302 https://objects.example/file' ;;
+            insecure) echo '302 http://objects.example/file' ;;
+            denied) return 22 ;;
+            timeout) return 28 ;;
+        esac
+    else
+        [[ $1 == https://objects.example/file || $1 == https://github.com/o/r/releases/download/t/f ]] || return 1
+        echo payload >"$dest"
+    fi
+}
+for reply in direct redirect; do
+    download_kernel_asset o/r t f "$api" ignored "$reply"
+    grep -qx payload "$reply"
+done
+for reply in insecure denied timeout; do
+    download_kernel_asset o/r t f "$api" ignored "$reply" && exit 11
+done
+download_kernel_asset o/r t f "https://other.invalid/assets/123" ignored unsafe && exit 12
+GITHUB_API_TOKEN=""
+download_kernel_asset o/r t f - https://github.com/o/r/releases/download/t/f public
+grep -qx payload public
+! grep 'objects.example' calls | grep -qE '(@-|Authorization)' || exit 13
+! grep -q 'test-token' calls || exit 14
+""")
+
+
+def test_r4_t3_release_to_package_validation(install_script_path):
+    if run_bash_cmd("command -v jq && command -v dpkg-deb").returncode:
+        pytest.skip("requires Linux jq and dpkg-deb")
+    run_installer_case(install_script_path, r"""
+ARCH=x86_64
+tag=x86_64-7.4.0
+mkdir fixtures output
+for kind in image headers; do
+    pkg=linux-$kind-7.4.0-bbrv3
+    mkdir -p "$kind/DEBIAN"
+    printf 'Package: %s\nVersion: 7.4.0-1\nArchitecture: amd64\nMaintainer: test <a@b.invalid>\nDescription: test\n' \
+        "$pkg" >"$kind/DEBIAN/control"
+    dpkg-deb --build "$kind" "fixtures/${pkg}_7.4.0-1_amd64.deb"
+done
+(cd fixtures && sha256sum *.deb >SHA256SUMS)
+data=$(jq -cn --args '[{tag_name:"x86_64-7.4.0",assets:[$ARGS.positional[] |
+      {name:.,url:"https://api.github.com/repos/o/r/releases/assets/1",
+       browser_download_url:("https://github.com/o/r/releases/download/x86_64-7.4.0/"+.)}]}]' \
+      "$(basename fixtures/linux-image-*.deb)" "$(basename fixtures/linux-headers-*.deb)" \
+      SHA256SUMS linux-libc-dev.deb linux-image-x-dbg_1.deb unused.deb)
+manifest=$(kernel_asset_manifest o/r "$tag" x86_64 <<<"$data")
+[[ $(jq '.assets|length' <<<"$manifest") == 3 ]]
+for name in ../a foo/bar linux-image-other.deb SHA256SUMS; do
+    bad=$(jq --arg name "$name" '.[0].assets += [{name:$name}]' <<<"$data")
+    kernel_asset_manifest o/r "$tag" x86_64 <<< "$bad" && exit 1
+done
+curl() {
+    local dest
+    while (( $# > 1 )); do
+        if [[ "$1" == -o ]]; then dest=$2; shift; fi; shift
+    done
+    cp "fixtures/${1##*/}" "$dest"
+}
+fetch_kernel_assets "$manifest" output
+touch output/unrelated.deb
+is_hyperv_system() { return 1; }
+assert_compatible_dkms() { echo "$2" >>dkms-log; }
+validate_kernel_packages output "$manifest"
+[[ $(wc -l <dkms-log) == 1 && -s "$img_deb" && -s "$hdr_deb" ]]
+is_hyperv_system() { return 0; }
+validate_kernel_packages output "$manifest" && exit 2
+mkdir -p headers/usr/src/linux-headers-7.4.0-bbrv3
+printf '%s\n' CONFIG_HYPERV=y CONFIG_HYPERV_NET=m CONFIG_HYPERV_STORAGE=y >headers/usr/src/linux-headers-7.4.0-bbrv3/.config
+dpkg-deb --build headers "$hdr_deb"
+ALLOW_UNVERIFIED=1
+validate_kernel_packages output "$manifest" && exit 5
+(cd output && sha256sum linux-image*.deb >SHA256SUMS)
+validate_kernel_packages output "$manifest" && exit 6
+ALLOW_UNVERIFIED=0
+(cd output && sha256sum linux-*.deb >SHA256SUMS)
+validate_kernel_packages output "$manifest"
+grep -qx output/extracted.config dkms-log
+sed -i 's/amd64/arm64/' headers/DEBIAN/control
+dpkg-deb --build headers "$hdr_deb"
+(cd output && sha256sum linux-*.deb >SHA256SUMS)
+validate_kernel_packages output "$manifest" && exit 3
+sed -i 's/arm64/amd64/;s/7.4.0-1/7.4.0-2/' headers/DEBIAN/control
+dpkg-deb --build headers output/linux-headers-7.4.0-bbrv3_7.4.0-2_amd64.deb
+manifest=$(jq '(.assets[] | select(.kind=="headers").name) |= sub("-1_";"-2_")' <<<"$manifest")
+(cd output && sha256sum linux-*.deb >SHA256SUMS)
+validate_kernel_packages output "$manifest" && exit 4
+[[ -e output/unrelated.deb ]]
 """)
 
 

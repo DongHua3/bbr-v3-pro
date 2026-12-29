@@ -29,8 +29,6 @@ name: 构建带有BBRv3的内核
     - cron: "17 */6 * * *"
 
 env:
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   GH_REPO: ${{ github.repository }}
 
 # 最小权限原则：顶层不授予写权限，由各 job 按需单独声明。
@@ -45,7 +43,7 @@ concurrency:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
@@ -55,9 +53,13 @@ jobs:
       force_rebuild: ${{ steps.plan.outputs.force_rebuild }}
       kernel_commit: ${{ steps.resolve_commit.outputs.kernel_commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: 检查最新内核和已发布版本
         id: plan
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_FORCE_REBUILD: ${{ inputs.verify_only || inputs.force_rebuild }}
           INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
         run: |
@@ -97,9 +99,11 @@ jobs:
             missing=0
             for arch in x86_64 arm64; do
               tag="$arch-$version"
-              if gh release view "$tag" >/dev/null 2>&1; then
-                echo "$tag already exists."
+              if python3 scripts/release.py remote "$tag"; then
+                echo "$tag passed package verification."
               else
+                rc=$?
+                [[ $rc == 3 ]] || exit "$rc"
                 echo "$tag is missing."
                 missing=1
               fi
@@ -113,18 +117,6 @@ jobs:
               echo "At least one release for $version is missing; build will continue."
             fi
           fi
-
-      - name: 检出 patches 与 scripts 目录
-        if: steps.plan.outputs.build_needed == 'true'
-        uses: actions/checkout@v4
-        with:
-          # 预检只需要补丁文件与源码解析脚本，不下载内核树。上下文漂移由构建阶段的
-          # apply-bbrv3-port.sh 用 git apply --check / patch --fuzz 判定，
-          # 这里不重复那件事，只回答「新系列发布了，补丁文件有没有跟上」并锁定精确标签 SHA。
-          sparse-checkout: |
-            patches
-            scripts
-          sparse-checkout-cone-mode: true
 
       - name: 锁定上游内核标签提交 SHA
         id: resolve_commit
@@ -146,7 +138,7 @@ jobs:
           set -euo pipefail
           series="${KERNEL_VERSION%.*}"
           want="patches/bbrv3-linux-${series}.patch"
-          fallback="$(ls patches/bbrv3-linux-*.patch 2>/dev/null | sort -V | tail -n 1 || true)"
+          fallback="$(find patches -maxdepth 1 -type f -name 'bbrv3-linux-*.patch' | sort -V | tail -n 1)"
 
           {
             echo "### BBRv3 补丁覆盖预检"
@@ -164,8 +156,7 @@ jobs:
 
           if [ -n "$fallback" ]; then
             # 上游开新系列（如 7.3 -> 7.4）时补丁必然缺席。此处不阻断构建：
-            # apply-bbrv3-port.sh 会回退到旧补丁并尝试 fuzz，产物可用性由
-            # 后面的补丁质量断言和 Release 说明里的 fuzz 标记兜底。
+            # 跨系列和模糊应用均仅保留候选包，validate 会阻止自动发布。
             # 但不提示的话，这条路径会安静地跑完，没人知道补丁已经落后一个系列。
             echo "| 状态 | **缺少 ${series} 系列补丁**，将回退到 \`$(basename "$fallback")\` 并尝试 fuzz 应用 |" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -181,7 +172,7 @@ jobs:
   cleanup:
     needs: preflight
     if: ${{ !inputs.verify_only && needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
     steps:
@@ -201,7 +192,7 @@ jobs:
     needs: [preflight]
     if: ${{ needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.preflight.outputs.kernel_commit != '' }}
     permissions:
-      contents: write
+      contents: read
     # 实测编译 81~101 分钟，此处留约一倍余量：既避免正常构建被误杀，
     # 也避免卡死的任务占着并发组把后续排队任务堵到默认 6 小时上限。
     timeout-minutes: 180
@@ -210,7 +201,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runs_on: ubuntu-latest
+            runs_on: ubuntu-24.04
             profile: standard
             profile_name: BBRv3
             release_suffix: ""
@@ -226,29 +217,13 @@ jobs:
       ARCH: ${{ matrix.arch }}
       KERNEL_VERSION: ${{ needs.preflight.outputs.kernel_version }}
       KERNEL_COMMIT: ${{ needs.preflight.outputs.kernel_commit }}
-      FORCE_REBUILD: ${{ needs.preflight.outputs.force_rebuild }}
     steps:
-      - name: 检查是否已发布
-        id: check_release
-        run: |
-          tag="${{ matrix.arch }}-${{ env.KERNEL_VERSION }}${{ matrix.release_suffix }}"
-          if [ "${FORCE_REBUILD:-false}" = "true" ]; then
-            echo "BUILD_NEEDED=true" >> "$GITHUB_ENV"
-            echo "FORCE_REBUILD is enabled; building latest kernel with ${{ matrix.profile_name }} even if $tag exists."
-          elif gh release view "$tag" >/dev/null 2>&1; then
-            echo "BUILD_NEEDED=false" >> "$GITHUB_ENV"
-            echo "$tag already exists; skipping build."
-          else
-            echo "BUILD_NEEDED=true" >> "$GITHUB_ENV"
-            echo "$tag does not exist; building latest kernel with ${{ matrix.profile_name }}."
-          fi
-
       - name: 检出代码
-        if: env.BUILD_NEEDED == 'true'
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 安装依赖项
-        if: env.BUILD_NEEDED == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -256,28 +231,24 @@ jobs:
             libncurses-dev libssl-dev libelf-dev \
             bison bc flex rsync debhelper \
             dpkg-dev fakeroot kmod cpio dwarves \
-            libdw-dev lz4 zstd xz-utils curl jq
+            libdw-dev lz4 zstd xz-utils curl jq dkms
 
       - name: 创建源码目录
-        if: env.BUILD_NEEDED == 'true'
         run: mkdir -p ./kernel/linux
 
       - name: 下载内核源代码（精确标签与 SHA 校验）
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel
         run: |
           set -euo pipefail
           bash "$GITHUB_WORKSPACE/scripts/kernel-source.sh" checkout "${{ env.KERNEL_VERSION }}" linux "${{ env.KERNEL_COMMIT }}"
 
       - name: 应用 BBRv3 补丁
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
         run: |
           bash "$GITHUB_WORKSPACE/scripts/apply-bbrv3-port.sh"
           grep -n "BBR_VERSION" net/ipv4/tcp_bbr.c
 
       - name: 补丁质量断言
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
         run: |
           # 模糊应用（fuzz）通过不代表补丁语义正确：patch 的退出码只说明 hunk
@@ -316,34 +287,19 @@ jobs:
 
           if [ "${PATCH_APPLIED_WITH_FUZZ:-0}" = "1" ]; then
             echo "::warning::BBRv3 补丁以 fuzz 方式应用，上下文与预期不符，建议尽快刷新 patches/ 中的补丁文件。"
-            echo "PATCH_FUZZ_NOTE=1" >> "$GITHUB_ENV"
           fi
 
-      - name: 编译声明
-        if: env.BUILD_NEEDED == 'true'
+      - name: 验证导出的 UAPI 头文件
         working-directory: ./kernel/linux
-        run: |
-          grep -v "MODULE_DESCRIPTION" net/ipv4/tcp_bbr.c > net/ipv4/tcp_bbr.c.tmp
-          mv net/ipv4/tcp_bbr.c.tmp net/ipv4/tcp_bbr.c
-          echo 'MODULE_DESCRIPTION("TCP BBR v3 (Bottleneck Bandwidth and RTT)");' >> net/ipv4/tcp_bbr.c
-          tail -n 5 net/ipv4/tcp_bbr.c
+        run: bash "$GITHUB_WORKSPACE/scripts/check-uapi.sh"
 
       - name: 准备 .config 并禁用证书检查
-        if: env.BUILD_NEEDED == 'true'
         timeout-minutes: 8
         working-directory: ./kernel/linux
         run: |
           bash "$GITHUB_WORKSPACE/scripts/prepare-kernel-config.sh" "${{ matrix.arch }}"
 
-      - name: 上传最终配置文件
-        if: env.BUILD_NEEDED == 'true' && matrix.profile == 'standard'
-        uses: actions/upload-artifact@v4
-        with:
-          name: config-${{ matrix.arch }}-${{ matrix.profile }}-${{ env.KERNEL_VERSION }}
-          path: ./build-configs/${{ matrix.arch }}*.config
-
       - name: 生成唯一 deb 版本号
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
         run: |
           # bindeb-pkg 默认版本号只由源码版本 + LOCALVERSION 组成，不含时间与 commit。
@@ -355,7 +311,6 @@ jobs:
           echo "Using KDEB_PKGVERSION=${KDEB_PKGVERSION}"
 
       - name: 预编译 BBRv3 模块并注入 headers 打包钩子
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
         run: |
           set -euo pipefail
@@ -370,7 +325,6 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/prepare-kernel-packaging.sh"
 
       - name: 构建内核 Debian 包
-        if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
         run: |
           if [ "${{ matrix.arch }}" = "arm64" ]; then
@@ -380,7 +334,6 @@ jobs:
           fi
 
       - name: 检查 deb 包并生成校验和
-        if: env.BUILD_NEEDED == 'true'
         run: |
           set -euo pipefail
           if find ./kernel -maxdepth 1 \( -name '*-dbg*.deb' -o -name '*-dbgsym*.deb' \) | grep -q .; then
@@ -397,174 +350,190 @@ jobs:
           fi
           dpkg-deb --extract "$hdr_deb" "$headers_dir"
           headers_config="$(find "$headers_dir/usr/src" -mindepth 2 -maxdepth 2 -name .config -print -quit)"
-          if [ -z "$headers_config" ] || ! cmp -s ./kernel/linux/.config "$headers_config"; then
+          if [ -z "$headers_config" ] || ! cmp -s ./kernel/linux/.config "$headers_config" ||
+             ! cmp -s "./build-configs/$ARCH-$KERNEL_VERSION.config" "$headers_config"; then
             echo "ERROR: linux-headers deb is missing embedded .config required for DKMS compatibility." >&2
             rm -rf "$headers_dir"
             exit 1
           fi
+          sudo bash scripts/check-headers.sh "$(dirname "$headers_config")"
+          test -s ./kernel/linux/net/ipv4/tcp_bbr.o
+          mkdir candidate
+          cp ./kernel/linux-{image,headers}-*.deb ./build-configs/"$ARCH-$KERNEL_VERSION.config" candidate/
+          {
+            echo "ARCH=$ARCH"
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
+            echo "KERNEL_COMMIT=$KERNEL_COMMIT"
+            echo "PROJECT_COMMIT=$GITHUB_SHA"
+            echo "RUN=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "RUNNER=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            echo "GCC=$(gcc -dumpfullversion)"
+            echo "GLIBC=$(getconf GNU_LIBC_VERSION)"
+            echo "BINUTILS=$(ld --version | head -n1)"
+            echo "PATCH_SERIES_MATCH=$PATCH_SERIES_MATCH"
+            echo "PATCH_EXACT=$PATCH_EXACT"
+            echo "PATCH_APPLIED_WITH_FUZZ=$PATCH_APPLIED_WITH_FUZZ"
+            echo "PATCH_SHA256=$PATCH_SHA256"
+            echo "COMPILED=1"
+          } | tee candidate/build-info.txt
+          (cd candidate && sha256sum *.deb *.config build-info.txt > SHA256SUMS)
           rm -rf "$headers_dir"
-          find ./kernel -maxdepth 1 -name 'linux-*.deb' -print | sort
-          # 供安装脚本做完整性校验
-          ( cd ./kernel && sha256sum linux-*.deb > SHA256SUMS )
-          cat ./kernel/SHA256SUMS
 
-      - name: 上传验证包
-        if: inputs.verify_only && env.BUILD_NEEDED == 'true'
+      - name: 保存候选包、配置与构建记录
         uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.arch }}-${{ env.KERNEL_VERSION }}
           if-no-files-found: error
-          path: |
-            ./kernel/linux-*.deb
-            ./kernel/SHA256SUMS
+          path: candidate/
 
-      - name: 发布前复查是否已发布
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' }}
-        run: |
-          tag="${{ matrix.arch }}-${KERNEL_VERSION}${{ matrix.release_suffix }}"
-          if [ "${FORCE_REBUILD:-false}" = "true" ]; then
-            echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
-            echo "FORCE_REBUILD is enabled; publishing this build regardless of existing release."
-            if gh release view "$tag" >/dev/null 2>&1; then
-              # 不在上传前删除旧包，避免上传失败或窗口期内 Release 残缺；
-              # 上传完成后再按新包清单清理被替代的旧 linux-*.deb。
-              echo "FORCE_REBUILD_CLEANUP=true" >> "$GITHUB_ENV"
-            fi
-          elif gh release view "$tag" >/dev/null 2>&1; then
-            echo "PUBLISH_NEEDED=false" >> "$GITHUB_ENV"
-            echo "$tag was published while this job was running; skipping upload and release."
-          else
-            echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
-            echo "$tag still missing; publishing this build."
-          fi
-
-      - name: 上传 deb 包
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
-        uses: actions/upload-artifact@v4
+  validate:
+    needs: [preflight, build]
+    if: ${{ needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      eligible: ${{ steps.check.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: deb-${{ matrix.arch }}-${{ matrix.profile }}
-          path: ./kernel/linux-*.deb
-
-      - name: 发布到 GitHub Release
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
-        # 锁定完整提交 SHA，防止第三方可变标签引入供应链风险
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ matrix.arch }}-${{ env.KERNEL_VERSION }}${{ matrix.release_suffix }}
-          files: |
-            ./kernel/linux-*.deb
-            ./kernel/SHA256SUMS
-            ./build-configs/${{ matrix.arch }}-${{ env.KERNEL_VERSION }}.config
-          body: |
-            带有 ${{ matrix.profile_name }} 的最新内核，适用于 ${{ matrix.arch }} 架构。
-
-            Debian 包版本: ${{ env.KDEB_PKGVERSION }}
-            ${{ env.PATCH_FUZZ_NOTE == '1' && '⚠️ 本次 BBRv3 补丁以 fuzz 方式应用，上下文与预期不符，请谨慎使用并尽快刷新 patches/ 中的补丁文件。' || '' }}
-
-      - name: 清理 force_rebuild 遗留旧资产
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' && env.FORCE_REBUILD_CLEANUP == 'true' }}
+          pattern: candidate-*
+          path: artifacts
+      - id: check
+        env:
+          VERSION: ${{ needs.preflight.outputs.kernel_version }}
+          COMMIT: ${{ needs.preflight.outputs.kernel_commit }}
         run: |
           set -euo pipefail
-          tag="${{ matrix.arch }}-${KERNEL_VERSION}${{ matrix.release_suffix }}"
-          declare -A keep_assets=()
-          for f in ./kernel/linux-*.deb; do
-            [ -f "$f" ] || continue
-            keep_assets["$(basename "$f")"]=1
-          done
-          while IFS= read -r existing_asset; do
-            [ -n "$existing_asset" ] || continue
-            if [ -z "${keep_assets[$existing_asset]:-}" ]; then
-              echo "Deleting superseded asset from $tag: $existing_asset"
-              gh release delete-asset "$tag" "$existing_asset" --yes || true
-            fi
-          done < <(gh release view "$tag" --json assets --jq '.assets[].name | select(startswith("linux-"))' 2>/dev/null || true)
+          python3 scripts/release.py gate "$VERSION" --commit "$COMMIT" | tee -a "$GITHUB_OUTPUT"
+          if grep -qx 'eligible=false' "$GITHUB_OUTPUT"; then
+            echo "::warning::补丁跨系列、模糊应用或源码提交不符，仅保留候选包。"
+          fi
 
-      - name: 记录已发布架构
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
-        run: |
-          mkdir -p ./publish-markers
-          touch "./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}"
-
-      - name: 上传发布标记
-        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
-        uses: actions/upload-artifact@v4
+  publish:
+    needs: [preflight, build, validate]
+    if: ${{ !inputs.verify_only && needs.preflight.result == 'success' && needs.build.result == 'success' && needs.validate.result == 'success' && needs.validate.outputs.eligible == 'true' }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ matrix.arch }}-${{ needs.preflight.outputs.kernel_version }}
+      FORCE_REBUILD: ${{ needs.preflight.outputs.force_rebuild }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: publish-${{ matrix.arch }}-${{ matrix.profile }}-${{ env.KERNEL_VERSION }}
-          path: ./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ env.TAG }}
+          path: candidate
+      - name: 发布前核对已有资产
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE_REBUILD" == true ]]; then
+            echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
+          elif python3 scripts/release.py remote "$TAG"; then
+            echo "PUBLISH_NEEDED=false" >> "$GITHUB_ENV"
+          else
+            rc=$?
+            [[ $rc == 3 ]] || exit "$rc"
+            echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
+          fi
+      - name: 生成构建来源证明
+        if: env.PUBLISH_NEEDED == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: candidate/*
+          create-storage-record: false
+      - name: 发布到 GitHub Release
+        if: env.PUBLISH_NEEDED == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: candidate/*
+          fail_on_unmatched_files: true
+          body: |
+            BBRv3 ${{ env.TAG }}
+            内核提交 ${{ needs.preflight.outputs.kernel_commit }}
+            构建记录 ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - name: 清理本项目已替换的旧 deb
+        if: env.PUBLISH_NEEDED == 'true' && env.FORCE_REBUILD == 'true'
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets --jq '.assets[].name' > assets.txt
+          while IFS= read -r name; do
+            if [[ "$name" =~ ^linux-(image|headers)-[0-9.]+-bbrv3_[0-9.-]+_(amd64|arm64)\.deb$ && ! -f "candidate/$name" ]]; then
+              gh release delete-asset "$TAG" "$name" --yes
+            fi
+          done < assets.txt
+      - name: 回读并核对已发布资产
+        if: env.PUBLISH_NEEDED == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py remote "$TAG" --expected candidate
+          mkdir publish-markers
+          sha256sum "candidate/$TAG.config" | cut -d' ' -f1 > "publish-markers/${{ matrix.arch }}-standard"
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH_NEEDED == 'true'
+        with:
+          name: publish-${{ env.TAG }}
+          path: publish-markers/
+          if-no-files-found: error
 
   update-config-baseline:
-    needs: [preflight, build]
-    if: ${{ !inputs.verify_only && needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
+    needs: [preflight, build, publish]
+    if: ${{ !inputs.verify_only && github.ref_type == 'branch' && needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
           fetch-depth: 0
-
-      - name: 下载本轮最终配置
-        uses: actions/download-artifact@v4
-        continue-on-error: true
+      - uses: actions/download-artifact@v4
         with:
-          pattern: config-*-standard-*
-          path: ./generated-configs
-          merge-multiple: true
-
-      - name: 下载发布标记
-        uses: actions/download-artifact@v4
-        continue-on-error: true
+          pattern: candidate-*
+          path: artifacts
+      - uses: actions/download-artifact@v4
         with:
-          pattern: publish-*-standard-*
-          path: ./publish-markers
+          pattern: publish-*
+          path: publish-markers
           merge-multiple: true
-
-      - name: 回写配置基线
+      - name: 针对目标分支最新版本比较配置
+        env:
+          VERSION: ${{ needs.preflight.outputs.kernel_version }}
         run: |
-          set -euxo pipefail
-          if [ ! -d ./publish-markers ] || ! find ./publish-markers -type f | grep -q .; then
-            echo "No published architectures found; skipping baseline update."
-            exit 0
-          fi
-
-          if [ ! -f ./generated-configs/x86_64.config ] && [ ! -f ./generated-configs/arm64.config ]; then
-            echo "No generated configs found; nothing to update."
-            exit 0
-          fi
-
-          if [ -f ./publish-markers/x86_64-standard ] && [ -f ./generated-configs/x86_64.config ]; then
-            cp ./generated-configs/x86_64.config ./x86-64.config
-          fi
-          if [ -f ./publish-markers/arm64-standard ] && [ -f ./generated-configs/arm64.config ]; then
-            cp ./generated-configs/arm64.config ./arm64.config
-          fi
-
-          if git diff --quiet -- x86-64.config arm64.config; then
-            echo "Generated configs match current baselines."
-            exit 0
-          fi
-
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add x86-64.config arm64.config
-          git commit -m "Refresh generated kernel config baselines [skip ci]"
-          # 并发提交冲突时 rebase 可能失败。失败就放弃本轮回写，
-          # 不要在 rebase 半途的状态上硬推：配置基线晚一轮更新没有危害，把 main 推坏有。
-          if ! git pull --rebase origin "${{ github.ref_name }}"; then
-            git rebase --abort 2>/dev/null || true
-            echo "::warning title=配置基线回写跳过::git pull --rebase 失败（可能存在并发推送冲突），本轮不更新基线"
-            exit 0
-          fi
-          git push origin "HEAD:${{ github.ref_name }}"
+          cp scripts/release.py "$RUNNER_TEMP/release.py"
+          for attempt in 1 2; do
+            git fetch origin "refs/heads/$GITHUB_REF_NAME"
+            git switch --detach FETCH_HEAD
+            python3 "$RUNNER_TEMP/release.py" baseline "$VERSION"
+            git diff --quiet -- x86-64.config arm64.config && exit 0
+            git add -- x86-64.config arm64.config
+            git commit -m "Refresh verified kernel config baselines [skip ci]"
+            if git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then exit 0; fi
+          done
+          echo "::warning::目标分支并发更新或无写权限，跳过本次回写。"
 
   notify-failure:
-    # build 被 skip（当天没有新版本）时两个 result 都不是 failure，不会触发。
+    # 只通知实际失败，跳过与取消不触发。
     # always() 是必需的：needs 里有失败任务时，不写 always() 本 job 会直接跳过。
-    needs: [preflight, build]
-    if: ${{ always() && !inputs.verify_only && (needs.preflight.result == 'failure' || needs.build.result == 'failure') }}
-    runs-on: ubuntu-latest
+    needs: [preflight, build, validate, publish, update-config-baseline]
+    if: ${{ always() && !inputs.verify_only && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-24.04
     permissions:
       # 失败时开 issue 提醒。没有这个权限，notify-failure 会以 403 结束，
       # 失败告警本身失败——比没有告警更危险。

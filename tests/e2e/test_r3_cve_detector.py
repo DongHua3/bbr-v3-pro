@@ -272,7 +272,7 @@ def test_r3_t4_real_repo_kernel_configs_report_reduced_without_blacklist(repo_ro
              patch.object(detector_module, "read_security_conf", return_value=""), \
              patch.object(detector_module, "is_module_loaded", return_value=False), \
              patch.object(detector_module, "check_af_alg_aead_bind", return_value=(False, "跳过")):
-            detector_module.main(json_output=True)
+            assert detector_module.main(json_output=True, strict=True) == 0
             report = json.loads(capsys.readouterr().out)
             assert report["cve_2026_31431"]["status"] == "reduced", f"{cfg_name} CVE status mismatch: {report}"
             assert report["dirty_frag"]["status"] == "reduced", f"{cfg_name} Dirty Frag status mismatch: {report}"
@@ -318,3 +318,37 @@ def test_r3_t2_read_security_conf_directory_aggregation_and_bin_true(detector_mo
         assert report["dirty_frag"]["status"] == "reduced"
         assert str(modprobe_dir / "10-custom-esp.conf") in report["dirty_frag"]["rules_source"]
         assert str(modprobe_dir / "20-custom-rxrpc.conf") in report["dirty_frag"]["rules_source"]
+
+
+@pytest.mark.parametrize("loaded,code", [(True, 2), (False, 3)])
+def test_r3_t2_strict_priority(detector_module, monkeypatch, capsys, loaded, code):
+    import json
+    d = detector_module
+    monkeypatch.setattr(d, "read_kernel_config", lambda *_: "")
+    monkeypatch.setattr(d, "read_security_conf", lambda *_: "")
+    monkeypatch.setattr(d, "is_module_loaded", lambda name: loaded and name == "esp4")
+    monkeypatch.setattr(d, "check_af_alg_aead_bind", lambda **_: (False, "skipped"))
+    assert d.cli(["--strict", "--json"]) == code
+    out = capsys.readouterr()
+    assert json.loads(out.out)["cve_2026_31431"]["status"] == "uncertain"
+    assert not out.err
+    assert d.cli([]) == 0
+
+
+def test_r3_t2_cli_errors_and_help(detector_module, monkeypatch, capsys):
+    d = detector_module
+    def broken():
+        raise OSError("mock read failure")
+    monkeypatch.setattr(d, "get_kernel_release", broken)
+    for args, status in [(["--help"], 0), (["-h"], 0), (["--bad"], 1)]:
+        with pytest.raises(SystemExit) as exc:
+            d.cli(args)
+        assert exc.value.code == status
+        output = capsys.readouterr()
+        if status:
+            assert not output.out and output.err
+        else:
+            assert "--strict" in output.out and not output.err
+    assert d.cli(["--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "mock read failure" in output.err

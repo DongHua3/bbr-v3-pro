@@ -15,7 +15,7 @@ set -u
 #   主版本 不兼容变更（配置文件路径、CLI 参数语义、菜单编号调整）
 #   次版本 新增功能（新调优预设、新 CLI 参数、新检查项）
 #   修订号 缺陷修复、文案与显示修正
-BBR_SCRIPT_VERSION="2.4.1"
+BBR_SCRIPT_VERSION="2.4.2"
 
 # 源码加载守卫：仅在被 source 且显式设置 BBR_SOURCE_ONLY=1 时跳过顶层环境检查与入口执行
 # 直接运行脚本时设置 BBR_SOURCE_ONLY=1 无法绕过 root/发行版/架构检查。
@@ -28,6 +28,8 @@ fi
 QUICK_COMMAND_PATH="${QUICK_COMMAND_PATH:-/usr/local/bin/bbr}"
 UPSTREAM_REPO="DongHua3/bbr-v3-pro"
 GITHUB_REPO="${GITHUB_REPO:-${BBR_REPO:-$UPSTREAM_REPO}}"
+# 读取令牌前关掉命令跟踪。
+set +x
 GITHUB_API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 ASSUME_YES="${BBR_ASSUME_YES:-0}"
 NO_REBOOT="${BBR_NO_REBOOT:-0}"
@@ -48,7 +50,7 @@ HY2_CACHE_DIR="${HY2_CACHE_DIR:-/var/lib/bbr-v3-pro}"
 
 # 校验 owner/repo 格式，防止环境变量注入非法 URL
 is_valid_github_repo() {
-    [[ "${1:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+    [[ "${1:-}" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]]
 }
 
 # ==============================================================================
@@ -58,97 +60,58 @@ is_valid_github_repo() {
 #  注意：本函数定义在脚本顶部，因为 --update 参数分支在 root 与发行版检查
 #  之前就要用到它（更新自身不应依赖被更新的环境）。
 # ==============================================================================
+script_version() {
+    local file=$1
+    [[ -s "$file" && ! -L "$file" ]] &&
+        head -n 1 "$file" | grep -Eq '^#!.*\bbash\b' &&
+        grep -q '^QUICK_COMMAND_PATH=' "$file" &&
+        grep -Fxq 'UPSTREAM_REPO="DongHua3/bbr-v3-pro"' "$file" &&
+        bash -n "$file" || return 1
+    awk -F'"' '/^BBR_SCRIPT_VERSION=/ {n++}
+        /^BBR_SCRIPT_VERSION="[0-9]+\.[0-9]+\.[0-9]+"$/ {version=$2}
+        END {if(n!=1 || !version) exit 1; print version}' "$file"
+}
+
+# 在同一目录校验后替换。返回 2 表示已有相同版本，无需写入。
+stage_quick_command() (
+    local source=$1 force=$2 target=$QUICK_COMMAND_PATH dir tmp new installed
+    local current=$BBR_SCRIPT_VERSION repo="${GITHUB_REPO:-$UPSTREAM_REPO}"
+    is_valid_github_repo "$repo" && safe_file_path "$target" || return 1
+    dir=$(dirname "$target") || return 1
+    mkdir -p -- "$dir" || return 1
+    tmp=$(mktemp "$dir/.bbr.update.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [[ -n "$source" ]]; then
+        cp -- "$source" "$tmp" || return 1
+    else
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
+            -H 'Cache-Control: no-cache' -o "$tmp" "https://raw.githubusercontent.com/$repo/main/install.sh" ||
+            { log_error "脚本下载失败，保留原文件。" >&2; return 1; }
+    fi
+    new=$(script_version "$tmp") || { log_error "脚本标识、版本或语法无效。" >&2; return 1; }
+    if [[ -e "$target" ]]; then
+        installed=$(script_version "$target") || { log_error "原快捷命令归属或内容异常，已保留 $target" >&2; return 1; }
+        current=$(printf '%s\n' "$current" "$installed" | sort -V | tail -n 1) || return 1
+        if (( !force )) && [[ "$installed" == "$new" ]]; then return 2; fi
+    fi
+    if (( !force )) && ! printf '%s\n%s\n' "$current" "$new" | sort -V -C; then
+        log_warn "拒绝将 v$current 降至 v$new。确认后可使用 --update --force。" >&2
+        return 1
+    fi
+    chmod 755 "$tmp" && mv -fT -- "$tmp" "$target" || return 1
+    log_success "已安装 v$new 到 $target"
+)
+
 self_update() {
-    local force="${1:-0}"
-    local target="$QUICK_COMMAND_PATH"
-    local repo="${GITHUB_REPO:-$UPSTREAM_REPO}"
-    local url tmp new target_dir stage_tmp
+    local rc=0
     SELF_UPDATED=0
-
-    if ! is_valid_github_repo "$repo"; then
-        echo "[ERROR] 非法的仓库地址格式: $repo（期望 owner/repo）" >&2
-        return 1
-    fi
-    url="https://raw.githubusercontent.com/${repo}/main/install.sh"
-    echo "当前版本: v$BBR_SCRIPT_VERSION"
-    echo "正在获取最新版..."
-
-    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        echo "[ERROR] 需要 curl 或 wget 才能更新。" >&2
-        return 1
-    fi
-
-    tmp="$(mktemp)"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -H 'Cache-Control: no-cache' -o "$tmp" "$url" \
-            || { echo "[ERROR] 下载失败，请检查网络。" >&2; rm -f "$tmp"; return 1; }
-    else
-        wget -q -O "$tmp" "$url" \
-            || { echo "[ERROR] 下载失败，请检查网络。" >&2; rm -f "$tmp"; return 1; }
-    fi
-
-    # 校验下载到的确实是本项目脚本，避免把坏文件写进 PATH
-    if ! grep -q 'QUICK_COMMAND_PATH=' "$tmp" 2>/dev/null; then
-        echo "[ERROR] 下载内容校验失败（不是本项目脚本），已放弃更新。" >&2
-        rm -f "$tmp"; return 1
-    fi
-
-    new="$(grep -m1 '^BBR_SCRIPT_VERSION=' "$tmp" | cut -d'"' -f2)"
-    if [[ -z "$new" ]]; then
-        echo "[ERROR] 无法识别新版本号，已放弃更新。" >&2
-        rm -f "$tmp"; return 1
-    fi
-
-    # 版本比较：raw.githubusercontent.com 的边缘缓存不尊重 Cache-Control，
-    # 刚推送后可能仍返回旧版本。不区分"相同"与"更旧"会让用户误判。
-    if [[ "$new" == "$BBR_SCRIPT_VERSION" ]]; then
-        if (( force )); then
-            echo "远端与本地同为 v$new，已指定强制覆盖，继续写入。"
-        else
-            echo "已是最新版本 v$new，无需更新。"
-            echo "（若确认远端已发布更新版，可能是 raw CDN 缓存未刷新，"
-            echo "  可等待几分钟后重试；或执行：$0 --update --force）"
-            rm -f "$tmp"
-            return 0
-        fi
-    fi
-
-    if (( force == 0 )) && [[ "$new" != "$BBR_SCRIPT_VERSION" ]] \
-        && ! printf '%s\n%s\n' "$BBR_SCRIPT_VERSION" "$new" | sort -V -C; then
-        echo "[WARN] 远端版本 v$new 低于本地 v$BBR_SCRIPT_VERSION，" >&2
-        echo "       通常是 raw CDN 缓存尚未刷新，本次不做覆盖以免降级。" >&2
-        echo "       如确认要强制覆盖：$0 --update --force" >&2
-        rm -f "$tmp"
-        return 1
-    fi
-
-    # 在目标目录创建临时文件并原子 mv 替换（新 inode），
-    # 避免菜单内执行自更新时原地覆盖正在运行的脚本 inode 导致 bash 偏移错位。
-    target_dir="$(dirname "$target")"
-    if [[ $EUID -ne 0 ]]; then
-        if ! command -v sudo >/dev/null 2>&1; then
-            echo "[ERROR] 需要 root 权限写入 $target（且系统无 sudo）。" >&2
-            rm -f "$tmp"; return 1
-        fi
-        stage_tmp="$(sudo mktemp "${target_dir}/.bbr.update.XXXXXX" 2>/dev/null || true)"
-        if [[ -z "$stage_tmp" ]] || ! sudo cp "$tmp" "$stage_tmp" || ! sudo chmod 755 "$stage_tmp" || ! sudo mv -f "$stage_tmp" "$target"; then
-            [[ -n "$stage_tmp" ]] && sudo rm -f "$stage_tmp" 2>/dev/null || true
-            echo "[ERROR] 写入 $target 失败。" >&2
-            rm -f "$tmp"; return 1
-        fi
-    else
-        stage_tmp="$(mktemp "${target_dir}/.bbr.update.XXXXXX" 2>/dev/null || true)"
-        if [[ -z "$stage_tmp" ]] || ! cp "$tmp" "$stage_tmp" || ! chmod 755 "$stage_tmp" || ! mv -f "$stage_tmp" "$target"; then
-            [[ -n "$stage_tmp" ]] && rm -f "$stage_tmp" 2>/dev/null || true
-            echo "[ERROR] 写入 $target 失败。" >&2
-            rm -f "$tmp"; return 1
-        fi
-    fi
-    rm -f "$tmp"
-    SELF_UPDATED=1
-
-    echo "[OK] 已更新: v$BBR_SCRIPT_VERSION -> v$new  ($target)"
-    return 0
+    stage_quick_command "" "${1:-0}" || rc=$?
+    case "$rc" in
+        0) SELF_UPDATED=1 ;;
+        2) log_info "已是相同版本，无需更新。" ;;
+        *) return 1 ;;
+    esac
 }
 
 # 色彩定义
@@ -176,16 +139,8 @@ fetch_hy2() {
     for url in \
         "https://raw.githubusercontent.com/DongHua3/3x-ui-hy2-hop/$HY2_REV/hy2_hop_tool.sh" \
         "https://api.github.com/repos/DongHua3/3x-ui-hy2-hop/contents/hy2_hop_tool.sh?ref=$HY2_REV"; do
-        if command -v curl >/dev/null 2>&1; then
-            curl -q -fsSL --proto '=https' --connect-timeout 8 --max-time 30 \
-                -H 'Accept: application/vnd.github.raw+json' -o "$file" "$url" || continue
-        elif command -v wget >/dev/null 2>&1; then
-            wget -q --https-only --timeout=15 --tries=1 \
-                --header='Accept: application/vnd.github.raw+json' -O "$file" "$url" || continue
-        else
-            log_error "获取 Hy2 工具需要 curl 或 wget。" >&2
-            return 1
-        fi
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
+            -H 'Accept: application/vnd.github.raw+json' -o "$file" "$url" || continue
         hy2_verified "$file" && return 0
     done
     log_error "Hy2 工具下载失败或 SHA-256 不匹配，已停止执行。" >&2
@@ -280,7 +235,7 @@ show_help() {
     echo "bbr-v3-pro v$BBR_SCRIPT_VERSION"
     echo "用法: $0 [选项]"
     echo "  --version                  查看脚本版本"
-    echo "  --update [--force]         把快捷命令 bbr 更新到最新版（--force 强制覆盖）"
+    echo "  --update [--yes] [--force] 把快捷命令 bbr 更新到最新版（--force 强制覆盖）"
     echo "  --status                   查看当前网络状态与内核版本"
     echo "  --install-kernel           安装/更新最新版 BBRv3 内核"
     echo "  --install-kernel=<ver>     安装指定版本 BBRv3 内核（如 7.3.1）"
@@ -323,14 +278,18 @@ if (( ! BBR_SOURCED )); then
         for _earg in "$@"; do
             case "$_earg" in
                 --version|-V)
+                    [[ -z "$_early_action" || "$_early_action" == "version" ]] || { log_error "主操作冲突"; exit 1; }
                     _early_action="version"
                     ;;
                 --help|-h)
+                    [[ -z "$_early_action" || "$_early_action" == "help" ]] || { log_error "主操作冲突"; exit 1; }
                     _early_action="help"
                     ;;
                 --update|--self-update)
+                    [[ -z "$_early_action" || "$_early_action" == "update" ]] || { log_error "主操作冲突"; exit 1; }
                     _early_action="update"
                     ;;
+                --yes|-y) ASSUME_YES=1 ;;
                 --force|-f)
                     _early_force=1
                     ;;
@@ -355,7 +314,7 @@ if (( ! BBR_SOURCED )); then
                         exit 1
                     fi
                     if (( EUID != 0 )) && is_valid_github_repo "$GITHUB_REPO"; then
-                        sudo bash "$0" "$@"
+                        sudo env GITHUB_REPO="$GITHUB_REPO" bash "$0" "$@"
                         exit $?
                     fi
                     is_valid_github_repo "$GITHUB_REPO" || { log_error "非法的仓库地址格式: $GITHUB_REPO"; exit 1; }
@@ -446,7 +405,6 @@ apt_refresh() (
 check_and_install_deps() {
     local missing_pkgs=()
     command -v curl >/dev/null 2>&1   || missing_pkgs+=("curl")
-    command -v wget >/dev/null 2>&1   || missing_pkgs+=("wget")
     command -v jq >/dev/null 2>&1     || missing_pkgs+=("jq")
     command -v dpkg >/dev/null 2>&1   || missing_pkgs+=("dpkg")
     command -v awk >/dev/null 2>&1    || missing_pkgs+=("gawk")
@@ -508,46 +466,10 @@ is_self_script_file() {
 
 # 默认自动注册快捷命令 bbr (安全校验管道路径，防止把 /dev/fd/* 复制为空文件)
 ensure_quick_command() {
-    [[ -f "$QUICK_COMMAND_PATH" ]] && return 0
-
-    # 函数内用 BASH_SOURCE 比 $0 可靠，退化到 $0
+    [[ ! -e "$QUICK_COMMAND_PATH" ]] || return 0
     local self="${BASH_SOURCE[0]:-$0}"
-    if [[ -n "$self" && "$self" != /* ]]; then
-        if command -v realpath >/dev/null 2>&1; then
-            self="$(realpath "$self" 2>/dev/null || echo "$self")"
-        elif command -v readlink >/dev/null 2>&1; then
-            self="$(readlink -f "$self" 2>/dev/null || echo "$self")"
-        elif [[ -e "$self" ]]; then
-            self="$(cd "$(dirname "$self")" 2>/dev/null && pwd -P)/$(basename "$self")"
-        fi
-    fi
-
-    local target_dir stage_tmp
-    target_dir="$(dirname "$QUICK_COMMAND_PATH")"
-
-    if is_self_script_file "$self"; then
-        stage_tmp="$(mktemp "${target_dir}/.bbr.install.XXXXXX" 2>/dev/null || true)"
-        if [[ -n "$stage_tmp" ]] && cp "$self" "$stage_tmp" && chmod 755 "$stage_tmp" && mv -f "$stage_tmp" "$QUICK_COMMAND_PATH"; then
-            return 0
-        fi
-        [[ -n "$stage_tmp" ]] && rm -f "$stage_tmp" 2>/dev/null || true
-    fi
-
-    # 管道执行或文件名不可靠时走网络；写入临时文件校验后再原子替换，避免留下残缺文件
-    if ! is_valid_github_repo "$GITHUB_REPO"; then
-        log_warn "GITHUB_REPO 格式非法 ($GITHUB_REPO)，跳过快捷命令自动安装。"
-        return 0
-    fi
-    local dl_tmp
-    dl_tmp="$(mktemp "${target_dir}/.bbr.install.XXXXXX" 2>/dev/null || mktemp)"
-    if curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/main/install.sh" -o "$dl_tmp" 2>/dev/null \
-        && grep -q 'QUICK_COMMAND_PATH=' "$dl_tmp" 2>/dev/null \
-        && chmod 755 "$dl_tmp" \
-        && mv -f "$dl_tmp" "$QUICK_COMMAND_PATH"; then
-        return 0
-    fi
-    rm -f "$dl_tmp" 2>/dev/null || true
-    log_warn "快捷命令 $QUICK_COMMAND_PATH 安装失败，不影响本次运行。"
+    if ! is_self_script_file "$self"; then self=""; fi
+    stage_quick_command "$self" 0 || log_warn "未写入快捷命令，本次会话可继续使用。"
 }
 
 # ==============================================================================
@@ -1896,7 +1818,7 @@ get_network_metrics() {
         METRIC_QDISC="$METRIC_QDISC_DEFAULT"
     fi
 
-    if bbr_is_v3; then
+    if [[ "$METRIC_ALGO" == bbr ]] && bbr_is_v3; then
         METRIC_ALGO_DISPLAY="${METRIC_ALGO} (v3)"
     else
         METRIC_ALGO_DISPLAY="${METRIC_ALGO}"
@@ -2270,14 +2192,20 @@ assert_supported_kernel_install_system() {
     return 0
 }
 
-gh_api_get() {
-    local url="$1"
-    if [[ -n "$GITHUB_API_TOKEN" ]]; then
-        curl -fsSL -H "Authorization: Bearer $GITHUB_API_TOKEN" -H "Accept: application/vnd.github+json" "$url"
-    else
-        curl -fsSL "$url"
-    fi
+github_header() {
+    [[ -n "$GITHUB_API_TOKEN" ]] || return 0
+    [[ "$GITHUB_API_TOKEN" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    printf 'Authorization: Bearer %s\n' "$GITHUB_API_TOKEN"
 }
+
+gh_api_get() (
+    set +x
+    set -o pipefail
+    local url=$1
+    [[ "$url" =~ ^https://api\.github\.com/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases[/?] ]] || return 1
+    github_header | curl -q -fsS --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
+        -H @- -H 'Accept: application/vnd.github+json' "$url"
+)
 
 check_release_api_response() {
     local response="${1:-}"
@@ -2289,7 +2217,7 @@ check_release_api_response() {
     local api_msg
     api_msg="$(echo "$response" | jq -r 'if type=="object" and has("message") then .message else "" end' 2>/dev/null || true)"
     if [[ -n "$api_msg" ]]; then
-        log_error "GitHub API 返回错误 ($repo): $api_msg"
+        log_error "GitHub API 返回错误 ($repo)，请核对仓库及令牌权限。"
         if [[ "$api_msg" == *"rate limit"* ]]; then
             log_info "提示: 可通过 export GITHUB_TOKEN=你的令牌 避免匿名 API 限流。"
         fi
@@ -2414,21 +2342,16 @@ assert_compatible_dkms() {
     return 0
 }
 
-extract_headers_config() {
-    local headers_deb="$1"
-    local out_cfg="$2"
-    local cfg_member
-    cfg_member="$(set +o pipefail; dpkg-deb --fsys-tarfile "$headers_deb" 2>/dev/null | tar -tf - 2>/dev/null | grep -E '^\./usr/src/linux-headers-[^/]+/\.config$' | head -n 1 || true)"
-    [[ -n "$cfg_member" ]] || return 1
-    ( set +o pipefail; dpkg-deb --fsys-tarfile "$headers_deb" 2>/dev/null | tar -xOf - "$cfg_member" > "$out_cfg" 2>/dev/null ) || return 1
-    [[ -s "$out_cfg" ]]
-}
+extract_headers_config() (
+    set -o pipefail
+    local member="./usr/src/linux-headers-$3/.config"
+    dpkg-deb --fsys-tarfile "$1" | tar -xOf - "$member" > "$2" 2>/dev/null && [[ -s "$2" ]]
+)
 
 assert_cloud_kernel_config() {
     local cfg_file="$1"
-    [[ -r "$cfg_file" ]] || return 0
-
     if is_hyperv_system; then
+        [[ -s "$cfg_file" ]] || { log_error "Hyper-V 缺少可信配置，停止安装。"; return 1; }
         local sym
         for sym in CONFIG_HYPERV CONFIG_HYPERV_NET CONFIG_HYPERV_STORAGE; do
             if ! grep -Eq "^${sym}=[ym]$" "$cfg_file" 2>/dev/null; then
@@ -2440,55 +2363,49 @@ assert_cloud_kernel_config() {
     return 0
 }
 
+# 只读取清单指定的两个文件。通过 Bash 动态作用域返回校验过的路径和包信息。
 validate_kernel_packages() {
-    local workdir="$1"
-    local -a image_debs=()
-    local -a header_debs=()
-    local deb
-
-    for deb in "$workdir"/linux-*.deb; do
-        [[ -f "$deb" ]] || continue
-        if ! dpkg-deb -I "$deb" >/dev/null 2>&1; then
-            log_error "安装包损坏或 dpkg 无法读取: $deb"
-            return 1
+    local dir=$1 manifest=$2 tag version deb_arch kind file deb pkg ver machine cfg="" checked=0
+    tag=$(jq -er '.tag' <<< "$manifest") || return 1
+    case "$ARCH:$tag" in
+        x86_64:x86_64-*) deb_arch=amd64 ;;
+        aarch64:arm64-*) deb_arch=arm64 ;;
+        *) log_error "目标架构与标签不符：$ARCH / $tag"; return 1 ;;
+    esac
+    version=${tag#*-}
+    [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ ]] || version+=.0
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    target_krel="$version-bbrv3"
+    for kind in image headers; do
+        file=$(jq -er --arg kind "$kind" '.assets[] | select(.kind==$kind) | .name' <<< "$manifest") || return 1
+        deb="$dir/$file"
+        [[ -s "$deb" && ! -L "$deb" && "$file" != */* ]] || return 1
+        verify_kernel_asset "$dir" "$file" "$kind" checked || return 1
+        pkg=$(dpkg-deb -f "$deb" Package) && ver=$(dpkg-deb -f "$deb" Version) &&
+            machine=$(dpkg-deb -f "$deb" Architecture) || { log_error "无法读取 deb 元数据：$file"; return 1; }
+        if [[ "$pkg" != "linux-$kind-$target_krel" || "$machine" != "$deb_arch" ||
+              "$ver" != "$version"-* || "$file" != "${pkg}_${ver}_${machine}.deb" ]]; then
+            log_error "安装包的名称、版本、发行号或架构与 $tag 不符：$file"; return 1
         fi
-        case "$(basename "$deb")" in
-            linux-image-*) image_debs+=("$deb") ;;
-            linux-headers-*) header_debs+=("$deb") ;;
-        esac
+        if [[ "$kind" == image ]]; then
+            img_deb=$deb; img_pkg_name=$pkg; deb_ver=$ver
+        else
+            [[ "$ver" == "$deb_ver" ]] || { log_error "image 与 headers 版本不一致。"; return 1; }
+            hdr_deb=$deb; hdr_pkg_name=$pkg
+        fi
     done
 
-    if (( ${#image_debs[@]} != 1 )); then
-        log_error "安装包校验失败：期望恰好 1 个 linux-image-*.deb，实际找到 ${#image_debs[@]} 个。"
-        return 1
+    # checked 此时记录 headers 的校验结果，历史包缺少摘要时不能用作驱动证据。
+    if (( checked )) && extract_headers_config "$hdr_deb" "$dir/extracted.config" "$target_krel"; then
+        cfg="$dir/extracted.config"
     fi
-    if (( ${#header_debs[@]} != 1 )); then
-        log_error "安装包校验失败：期望恰好 1 个 linux-headers-*.deb，实际找到 ${#header_debs[@]} 个。"
-        return 1
+    if jq -e '.assets | any(.kind=="config")' <<< "$manifest" >/dev/null; then
+        [[ -s "$dir/$tag.config" && ! -L "$dir/$tag.config" ]] || return 1
+        verify_kernel_asset "$dir" "$tag.config" config checked || return 1
+        if [[ -z "$cfg" && "$checked" == 1 ]]; then cfg="$dir/$tag.config"; fi
     fi
-
-    local img_ver hdr_ver
-    img_ver="$(dpkg-deb -f "${image_debs[0]}" Version 2>/dev/null || true)"
-    hdr_ver="$(dpkg-deb -f "${header_debs[0]}" Version 2>/dev/null || true)"
-    if [[ -z "$img_ver" || "$img_ver" != "$hdr_ver" ]]; then
-        log_error "linux-image (${img_ver:-未知}) 与 linux-headers (${hdr_ver:-未知}) 版本不一致，拒绝安装。"
-        return 1
-    fi
-
-    local extracted_cfg="$workdir/extracted.config"
-    if extract_headers_config "${header_debs[0]}" "$extracted_cfg"; then
-        assert_cloud_kernel_config "$extracted_cfg" || return 1
-        assert_compatible_dkms "${2:-}" "$extracted_cfg" || return 1
-    else
-        local ext_cfg
-        for ext_cfg in "$workdir"/*.config; do
-            if [[ -f "$ext_cfg" ]]; then
-                assert_cloud_kernel_config "$ext_cfg" || return 1
-                assert_compatible_dkms "${2:-}" "$ext_cfg" || return 1
-            fi
-        done
-    fi
-    return 0
+    assert_compatible_dkms "$tag" "$cfg" || return 1
+    assert_cloud_kernel_config "$cfg" || return 1
 }
 
 list_fallback_kernels() {
@@ -2666,9 +2583,12 @@ assert_kernel_boot_ready() {
     fi
 
     # Hyper-V / Azure 虚拟机额外检查：若 storvsc/netvsc 编译为模块 (=m)，必须已打入 initrd.img
-    if is_hyperv_system && command -v lsinitramfs >/dev/null 2>&1 && [[ -r "${BOOT_DIR}/config-${krel}" ]]; then
+    if is_hyperv_system; then
+        assert_cloud_kernel_config "${BOOT_DIR}/config-${krel}" || return 1
+        grep -Eq '^CONFIG_HYPERV_(STORAGE|NET)=m$' "${BOOT_DIR}/config-${krel}" || return 0
+        command -v lsinitramfs >/dev/null || { log_error "无法核实 Hyper-V initrd 驱动。"; return 1; }
         local initrd_files
-        initrd_files="$(lsinitramfs "${BOOT_DIR}/initrd.img-${krel}" 2>/dev/null || true)"
+        initrd_files="$(lsinitramfs "${BOOT_DIR}/initrd.img-${krel}")" || return 1
         if grep -q '^CONFIG_HYPERV_STORAGE=m$' "${BOOT_DIR}/config-${krel}" 2>/dev/null; then
             if ! echo "$initrd_files" | grep -qE 'hv_storvsc\.ko'; then
                 log_error "Hyper-V 启动自检失败：${BOOT_DIR}/initrd.img-${krel} 缺少 hv_storvsc 存储驱动模块！"
@@ -2690,68 +2610,92 @@ assert_kernel_boot_ready() {
 #  默认采用 fail-closed 策略：缺少 SHA256SUMS 或条目缺失时拒绝安装，
 #  除非显式传入 --allow-unverified 或设置 BBR_ALLOW_UNVERIFIED=1。
 # ==============================================================================
-fetch_kernel_assets() {
-    local asset_urls="$1"
-    local workdir="$2"
-    local url base name want got
-    local -a debs=()
+# 严格绑定仓库、标签和架构。只给选择出的包和证明文件分配落盘路径。
+kernel_asset_manifest() {
+    local repo=$1 tag=$2 arch=$3
+    is_valid_github_repo "$repo" || return 1
+    [[ "$arch" == x86_64 || "$arch" == arm64 ]] || return 1
+    [[ "$tag" =~ ^$arch-[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || return 1
+    jq -ce --arg repo "$repo" --arg tag "$tag" --arg arch "$arch" '
+      map(select(.tag_name==$tag and (.draft|not) and (.prerelease|not)))
+      | if length != 1 then error("release missing or ambiguous") else .[0].assets end
+      | if type != "array" or any(.[]; (.name|type)!="string" or
+           (.name|test("^[A-Za-z0-9][A-Za-z0-9_+.-]*\\z")|not)) or
+           (length != (map(.name)|unique|length))
+        then error("invalid or duplicate asset name") else . end
+      | map(select(.name|test("-dbg(sym)?_|-dbgsym_")|not)
+          | (if (.name|test("^linux-image-.*\\.deb$")) then "image"
+             elif (.name|test("^linux-headers-.*\\.deb$")) then "headers"
+             elif .name=="SHA256SUMS" then "sums"
+             elif .name==($tag+".config") then "config"
+             else empty end) as $kind
+          | {name, url, browser_download_url, kind:$kind})
+      | if (map(select(.kind=="image"))|length)!=1 or (map(select(.kind=="headers"))|length)!=1
+        then error("expected one image and one headers package") else . end
+      | {repo:$repo,tag:$tag,arch:$arch,assets:.}'
+}
 
-    for url in $asset_urls; do
-        base="${url##*/}"
-
-        # 明确排除 linux-libc-dev：它是用户态开发头文件，不属于内核本体。
-        # 主线内核版本（如 7.2.8）的 libc-dev 会与发行版自带的 libc6-dev
-        # 产生版本冲突，导致后续 apt-get upgrade 报依赖损坏并锁死。
-        # 内核镜像/头文件的编译并不需要安装这个包。
-        if [[ "$base" == linux-libc-dev* ]]; then
-            log_info "跳过 $base（用户态开发头文件，会与发行版 libc6-dev 冲突，内核安装不需要）"
-            continue
-        fi
-
-        log_info "正在下载: $base"
-        if ! wget -q --show-progress "$url" -P "$workdir"; then
-            log_error "下载失败: $url"
-            return 1
-        fi
-        [[ "$base" == linux-*.deb ]] && debs+=("$base")
-    done
-
-    if (( ${#debs[@]} == 0 )); then
-        log_error "下载完成，但未取得任何 linux-*.deb 文件。"
-        return 1
+# API 请求不自动跟随跳转。302 使用全新的无认证 HTTPS 请求下载。
+download_kernel_asset() (
+    set +x
+    set -o pipefail
+    local repo=$1 tag=$2 name=$3 api=$4 browser=$5 dest=$6 url id response
+    local -a opts=(-q -fsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 1200)
+    if [[ -n "$GITHUB_API_TOKEN" ]]; then
+        id=${api##*/}
+        [[ "$id" =~ ^[0-9]+$ && "$api" == "https://api.github.com/repos/$repo/releases/assets/$id" ]] || return 1
+        response=$(github_header | curl "${opts[@]}" -H @- -H 'Accept: application/octet-stream' \
+            -o "$dest" -w '%{http_code} %{redirect_url}' "$api") || return 1
+        case "$response" in
+            200|200\ *) return 0 ;;
+            302\ https://*) url=${response#302 } ;;
+            *) return 1 ;;
+        esac
+    else
+        [[ "$browser" == "https://github.com/$repo/releases/download/$tag/$name" ]] || return 1
+        url=$browser
     fi
+    curl "${opts[@]}" -L -o "$dest" "$url"
+)
 
-    if [[ ! -f "$workdir/SHA256SUMS" ]]; then
-        if [[ "${ALLOW_UNVERIFIED:-0}" == "1" ]]; then
-            log_warn "该 Release 未提供 SHA256SUMS；已指定 --allow-unverified，跳过完整性校验继续安装。"
+verify_kernel_asset() {
+    local dir=$1 name=$2 kind=$3 want="" got
+    # 可选的第四个参数是调用方接收「确实匹配摘要」标记的变量名。
+    if [[ -n ${4:-} ]]; then printf -v "$4" %s 0; fi
+    if [[ -f "$dir/SHA256SUMS" ]]; then
+        [[ ! -L "$dir/SHA256SUMS" ]] || return 1
+        want=$(awk -v f="$name" '$2==f || $2=="*"f {if (++n>1 || NF!=2) exit 1; print $1}' "$dir/SHA256SUMS") || return 1
+    fi
+    if [[ -z "$want" ]]; then
+        if [[ "$kind" == config ]]; then
+            log_warn "没有配置文件摘要，忽略 $name"
             return 0
         fi
-        log_error "该 Release 未提供 SHA256SUMS，默认拒绝安装未校验内核包。"
-        log_info "如确认信任该历史 Release，请显式传入 --allow-unverified 或设置 BBR_ALLOW_UNVERIFIED=1 后重试。"
-        return 1
+        [[ "${ALLOW_UNVERIFIED:-0}" == 1 ]] || { log_error "$name 缺少 SHA256SUMS 校验条目。"; return 1; }
+        log_warn "历史包 $name 缺少摘要，已显式允许。"
+        return 0
     fi
+    got=$(sha256sum < "$dir/$name") || return 1
+    [[ "$want" =~ ^[a-fA-F0-9]{64}$ && "${want,,}" == "${got%% *}" ]] ||
+        { log_error "校验和不匹配：$name"; return 1; }
+    if [[ -n ${4:-} ]]; then printf -v "$4" %s 1; fi
+    log_success "SHA256 校验通过: $name"
+}
 
-    for name in "${debs[@]}"; do
-        want=$(awk -v f="$name" '$2 == f || $2 == "*"f {print $1; exit}' "$workdir/SHA256SUMS" 2>/dev/null || true)
-        if [[ -z "$want" ]]; then
-            if [[ "${ALLOW_UNVERIFIED:-0}" == "1" ]]; then
-                log_warn "SHA256SUMS 中未找到 $name 的校验值；已指定 --allow-unverified，跳过该校验。"
-                continue
-            fi
-            log_error "SHA256SUMS 中未找到 $name 的校验值，已中止安装。"
-            log_info "如确认信任该包，请显式传入 --allow-unverified 或设置 BBR_ALLOW_UNVERIFIED=1。"
-            return 1
+fetch_kernel_assets() {
+    local manifest=$1 workdir=$2 repo tag name api browser rows
+    repo=$(jq -er '.repo' <<< "$manifest") && is_valid_github_repo "$repo" || return 1
+    tag=$(jq -er '.tag' <<< "$manifest") || return 1
+    rows=$(jq -er '.assets | sort_by(.kind!="sums")[] |
+        [.name,(.url // "-"),(.browser_download_url // "-")] | @tsv' <<< "$manifest") || return 1
+    while IFS=$'\t' read -r name api browser; do
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_+.-]*$ && ! -e "$workdir/$name" && ! -L "$workdir/$name" ]] || return 1
+        log_info "正在下载: $name"
+        if ! download_kernel_asset "$repo" "$tag" "$name" "$api" "$browser" "$workdir/$name" ||
+            [[ ! -s "$workdir/$name" ]]; then
+            log_error "下载失败：$name"; return 1
         fi
-        got=$(sha256sum "$workdir/$name" 2>/dev/null | awk '{print $1}')
-        if [[ "$want" != "$got" ]]; then
-            log_error "校验和不匹配，安装包可能已损坏或被篡改，已中止: $name"
-            log_error "  期望: $want"
-            log_error "  实际: $got"
-            return 1
-        fi
-        log_success "SHA256 校验通过: $name"
-    done
-    return 0
+    done <<< "$rows"
 }
 
 select_release_tag_from_json() {
@@ -2779,8 +2723,7 @@ select_release_tag_from_json() {
           if type=="array" then
             map(
               select((.draft // false) == false and (.prerelease // false) == false)
-              | select(.tag_name | test("^" + $filter + "-[0-9]"; "i"))
-              | select((.tag_name | test("-max$"; "i")) | not)
+              | select(.tag_name | test("^" + $filter + "-[0-9]+\\.[0-9]+(\\.[0-9]+)?\\z"))
             )
             | sort_by(
                 ((.tag_name | capture("^[A-Za-z0-9_]+-(?<maj>[0-9]+)\\.(?<min>[0-9]+)(?:\\.(?<pat>[0-9]+))?"))
@@ -2815,7 +2758,7 @@ fetch_releases_json_for_repo() {
     fi
 
     local list_url="https://api.github.com/repos/${repo}/releases?per_page=100"
-    gh_api_get "$list_url" 2>/dev/null || true
+    gh_api_get "$list_url"
 }
 
 install_bbrv3_kernel() {
@@ -2848,8 +2791,8 @@ install_bbrv3_kernel() {
     [[ "$ARCH" == "aarch64" ]] && arch_filter="arm64"
 
     local release_data
-    release_data="$(fetch_releases_json_for_repo "$target_repo" "$arch_filter" "$requested_version")"
-    check_release_api_response "$release_data" "$target_repo" || true
+    release_data="$(fetch_releases_json_for_repo "$target_repo" "$arch_filter" "$requested_version")" || { log_error "获取 $target_repo 发布信息失败。"; return 1; }
+    check_release_api_response "$release_data" "$target_repo" || return 1
 
     local latest_tag=""
     if [[ -n "$release_data" ]]; then
@@ -2869,7 +2812,7 @@ install_bbrv3_kernel() {
             fi
             log_warn "BBR_ALLOW_UPSTREAM=1 已设置，将回退到上游中央源（安装第三方构建的内核）。"
             target_repo="$UPSTREAM_REPO"
-            release_data="$(fetch_releases_json_for_repo "$target_repo" "$arch_filter" "$requested_version")"
+            release_data="$(fetch_releases_json_for_repo "$target_repo" "$arch_filter" "$requested_version")" || { log_error "获取 $target_repo 发布信息失败。"; return 1; }
             check_release_api_response "$release_data" "$target_repo" || return 1
             if [[ -n "$release_data" ]]; then
                 latest_tag="$(select_release_tag_from_json "$release_data" "$arch_filter" "$requested_version")"
@@ -2884,56 +2827,21 @@ install_bbrv3_kernel() {
     fi
 
     log_info "匹配到内核版本标签: ${GREEN}$latest_tag${PLAIN} (来源: $target_repo)"
-    assert_compatible_dkms "$latest_tag" || return 1
-
-    local asset_urls
-    asset_urls=$(echo "$release_data" | jq -r --arg tag "$latest_tag" '
-      if type=="array" then
-        .[] | select(.tag_name == $tag) | .assets
-        | (
-            (map(select((.name | test("^linux-image-.*\\.deb$"; "i")) and ((.name | test("(-dbg_|-dbgsym_)"; "i")) | not))) | sort_by(.updated_at // .name) | if length > 0 then [last] else [] end)
-            + (map(select(.name | test("^linux-headers-.*\\.deb$"; "i"))) | sort_by(.updated_at // .name) | if length > 0 then [last] else [] end)
-            + map(select((.name | test("^linux-"; "i")) | not))
-          )
-        | .[].browser_download_url
-      else empty end
-    ' 2>/dev/null || true)
-
-    if [[ -z "$asset_urls" ]]; then
-        log_error "未能从 Release [$latest_tag] 解析出可下载的内核安装包。"
-        log_info "常见原因：GitHub API 限流（可先 export GITHUB_TOKEN=你的令牌 再重试）、"
-        log_info "或该 Release 未附带 linux-*.deb 资源。"
-        return 1
-    fi
-
-    local workdir
+    local manifest workdir
+    manifest=$(kernel_asset_manifest "$target_repo" "$latest_tag" "$arch_filter" <<< "$release_data") ||
+        { log_error "Release 资产名称或数量异常，已停止安装。"; return 1; }
     workdir="$(mktemp -d "${TMPDIR:-/tmp}/bbr_kernel_install.XXXXXX")" || return 1
-
-    fetch_kernel_assets "$asset_urls" "$workdir" || { rm -rf "$workdir"; return 1; }
-
-    # 严格验证 deb 包对完整性、版本一致性与云厂商 Hyper-V 驱动要求
-    if ! validate_kernel_packages "$workdir" "$latest_tag"; then
-        rm -rf "$workdir"
+    local deb_ver cur_ver img_pkg_name hdr_pkg_name target_krel img_deb hdr_deb need_prompt=0
+    if ! fetch_kernel_assets "$manifest" "$workdir" || ! validate_kernel_packages "$workdir" "$manifest"; then
+        rm -rf -- "$workdir"
         return 1
     fi
 
-    # 下载前置检查：若 deb 版本与已装内核完全相同，先征求确认
-    local deb_ver cur_ver img_pkg_name="" hdr_pkg_name="" target_krel="" need_prompt=0
-    for deb in "$workdir"/linux-image-*.deb; do
-        [[ -f "$deb" ]] || continue
-        img_pkg_name="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
-        target_krel="${img_pkg_name#linux-image-}"
-        deb_ver="$(dpkg-deb -f "$deb" Version 2>/dev/null || true)"
-        cur_ver="$(dpkg-query -W -f='${Version}' "$img_pkg_name" 2>/dev/null || true)"
-        if [[ -n "$deb_ver" && "$deb_ver" == "$cur_ver" ]]; then
-            log_info "当前内核版本 (${cur_ver}) 与要安装的版本相同，无需升级。"
-            need_prompt=1
-        fi
-    done
-    for deb in "$workdir"/linux-headers-*.deb; do
-        [[ -f "$deb" ]] || continue
-        hdr_pkg_name="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
-    done
+    cur_ver="$(dpkg-query -W -f='${Version}' "$img_pkg_name" 2>/dev/null || true)"
+    if [[ "$deb_ver" == "$cur_ver" ]]; then
+        log_info "当前内核包版本与目标相同 ($cur_ver)。"
+        need_prompt=1
+    fi
 
     if (( need_prompt )); then
         local reinstall_same="n"
@@ -2964,7 +2872,7 @@ install_bbrv3_kernel() {
     before_sig="$(kernel_sig)"
 
     local install_ok=0
-    if $SUDO dpkg -i "$workdir"/linux-*.deb; then
+    if $SUDO dpkg -i "$img_deb" "$hdr_deb"; then
         after_sig="$(kernel_sig)"
         install_ok=1
         log_success "内核包安装完成。"

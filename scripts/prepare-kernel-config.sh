@@ -48,6 +48,8 @@ apply_policy_config() {
   scripts/config --module IP6_NF_NAT
   scripts/config --module IP6_NF_MANGLE
   scripts/config --module IP6_NF_RAW
+  scripts/config --module NETFILTER_XT_TARGET_REDIRECT
+  scripts/config --module NETFILTER_XT_MATCH_ADDRTYPE
 
   scripts/config --disable DEBUG_INFO
   scripts/config --enable DEBUG_INFO_NONE
@@ -148,6 +150,10 @@ validate_config() {
   require_config_line 'CONFIG_IP_NF_NAT=m' 'CONFIG_IP_NF_NAT is not module-enabled.'
   require_config_line 'CONFIG_IP_NF_FILTER=m' 'CONFIG_IP_NF_FILTER is not module-enabled.'
   require_config_line 'CONFIG_IP_NF_TARGET_MASQUERADE=m' 'CONFIG_IP_NF_TARGET_MASQUERADE is not module-enabled.'
+  local sym
+  for sym in IP6_NF_IPTABLES_LEGACY IP6_NF_NAT IP6_NF_FILTER NETFILTER_XT_TARGET_REDIRECT NETFILTER_XT_MATCH_ADDRTYPE; do
+    require_config_line "CONFIG_$sym=m" "CONFIG_$sym is not module-enabled."
+  done
   require_config_line 'CONFIG_HYPERV=y' 'CONFIG_HYPERV is not enabled.'
   if [ "$arch" = "x86_64" ]; then
     require_config_line 'CONFIG_HYPERV_TIMER=y' 'CONFIG_HYPERV_TIMER is not enabled.'

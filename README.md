@@ -23,7 +23,7 @@
 ```bash
 base=https://raw.githubusercontent.com
 src=DongHua3/bbr-v3-pro/main/install.sh
-curl -fsSL "$base/$src" -o bbr.sh &&
+curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 "$base/$src" -o bbr.sh &&
   sudo bash ./bbr.sh
 ```
 
@@ -75,7 +75,9 @@ sudo bbr hy2 --apply --dry-run
 > [!IMPORTANT]
 > 换核前请保留可启动的发行版内核，并确认能使用云控制台。OpenVZ / LXC 等共享宿主内核的容器无法自行换核。项目内核未签名，安装器检测到 Secure Boot 已启用时默认停止。使用 IPsec、AFS 或第三方 DKMS 模块的主机，请先核对[驱动与引导限制](./docs/operations.md#换核前检查)。
 
-菜单 **2** 按架构选择已发布的内核包并校验 SHA-256。也可以用下面的命令安装，将重启留到维护窗口。
+如果有依赖 DKMS 的网卡、存储或其他驱动，请先看[外部模块兼容性](./docs/build.md#外部模块兼容性)。内核能启动，第三方模块仍可能因 GCC 或 glibc 版本差异而编译失败。
+
+菜单 **2** 按架构选择同一版本的内核镜像与头文件包，核对 SHA-256 和 deb 元数据。使用私有仓库前请阅读[认证和来源验证](./docs/build.md#从自己的仓库安装)。也可以用下面的命令安装，将重启留到维护窗口。
 
 ```bash
 sudo bbr --install-kernel --no-reboot

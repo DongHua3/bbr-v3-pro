@@ -19,7 +19,7 @@
 | 9 | 清除持久化调优 | `sudo bbr --clean` |
 | 10 | 卸载自建内核 | `sudo bbr --uninstall-kernel` |
 | 11 | 移除工具及调优配置 | `sudo bbr --uninstall-all` |
-| 12 | 更新快捷命令 | `sudo bbr --update` |
+| 12 | 更新快捷命令 | `sudo bbr --update --yes` |
 | 13 | 备份状态并禁用 IPv6 | `sudo bbr --disable-ipv6` |
 | 14 | 恢复 IPv6 | `sudo bbr --restore-ipv6` |
 | 15 | 应用内核模块黑名单 | `sudo bbr --mitigate-cve` |
@@ -109,17 +109,17 @@ sudo bbr hy2 --apply --main-port 8443 --hop-ports 47000-50000 --dry-run
 | 签名 | 项目内核未做 Shim/MOK 签名。检测到 Secure Boot 已启用时默认拦截。`--allow-secure-boot` 只跳过检查，不能使未签名内核获得信任 |
 | 驱动与网络 | 当前构建裁剪部分桌面显卡、音频、无线、IPsec ESP、RxRPC、AFS 和用户态 AEAD 接口。依赖这些功能时请保留发行版内核。两种架构都将 WireGuard 编译为内核模块 |
 | eBPF 工具 | 构建时关闭了 `DEBUG_INFO_BTF`。依赖 `/sys/kernel/btf/vmlinux` 的工具可能无法运行，换核前请核对监控和网络组件的要求 |
-| 第三方模块 | 头文件包保留 `.config`。DKMS 仍需支持目标内核和编译器。可对照 [x86_64](../x86-64.config) 与 [ARM64](../arm64.config) 配置 |
+| 第三方模块 | 头文件包保留 `.config`。DKMS 仍需支持目标内核和编译器。请先看[外部模块兼容性](./build.md#外部模块兼容性)。可对照 [x86_64](../x86-64.config) 与 [ARM64](../arm64.config) 配置 |
 
 ### 版本与安装校验
 
 `sudo bbr --install-kernel --no-reboot` 从当前架构的正式发布包中选择版本。要指定版本，可用 `sudo bbr --install-kernel=7.4.0 --no-reboot`。新内核会在后续重启并加载对应引导项后生效。
 
-1. 安装器下载匹配的 `linux-image` 与 `linux-headers`，跳过 `linux-libc-dev`。默认要求 `SHA256SUMS` 和对应条目，摘要不匹配时停止。历史包的 `--allow-unverified` 仅放宽缺失清单或条目的检查。
-2. 安装前将运行内核、包版本与状态、GRUB 菜单和默认配置保存到 `/var/lib/bbr-v3-pro/bootloader-backup/`。备份失败会停止安装。安装后检查内核镜像、initramfs 和可用的 GRUB 菜单项。Hyper-V 上具备相应工具和配置文件时，还会检查启动所需的存储和网络模块。
+1. 安装器从同一正式标签中选出唯一的一对 `linux-image` 与 `linux-headers`。校验包名、版本、内核发行号和架构，只把这两个文件传给 `dpkg`。跳过调试包、`linux-libc-dev` 及无关文件。默认要求 `SHA256SUMS` 和对应条目，摘要不匹配时停止。历史包的 `--allow-unverified` 仅放宽缺失清单或条目的检查。
+2. 安装前将运行内核、包版本与状态、GRUB 菜单和默认配置保存到 `/var/lib/bbr-v3-pro/bootloader-backup/`。备份失败会停止安装。安装后检查内核镜像、initramfs 和可用的 GRUB 菜单项。安装前优先读取已核验的 headers 中的 `.config`，其次使用有匹配摘要的单独配置。缺少可信配置时仍检查已登记 DKMS 模块的内核版本限制。Hyper-V / Azure 缺少可信配置或关键驱动时停止安装。若存储或网络驱动为模块，安装后还须确认已打入 initramfs。
 3. 安装失败会返回非零。只有本次新增、未锁定且未运行的包才允许自动清除。必须能核验备用内核和 APT 模拟结果。跳过清除时按备份恢复，清除成功后再生成菜单。部分清除失败时保留现场。
 
-脚本和自建内核分别更新。`sudo bbr --update` 更新本地快捷命令。发行版的软件包更新也不会自动把本项目发布的新内核装到主机上。请定期检查 [Releases](https://github.com/DongHua3/bbr-v3-pro/releases)。
+脚本和自建内核分别更新。`sudo bbr --update` 更新本地快捷命令，可带 `--yes` 或 `-y`。默认下载所选仓库公开可读的 `main/install.sh`，私有 Release 的令牌仅供 API 使用。首次注册和更新都在目标目录创建临时文件，验证项目标识、版本和 Bash 语法后原子替换。语法检查无法确认发布者身份，请先核对来源。下载要求 curl 使用 HTTPS，脚本连接和总超时分别为 8 秒和 30 秒，内核资产分别为 15 秒和 1200 秒。[私有仓库和来源证明](./build.md#从自己的仓库安装)另有说明。发行版的软件包更新也不会自动把本项目发布的新内核装到主机上。请定期检查 [Releases](https://github.com/DongHua3/bbr-v3-pro/releases)。
 
 ## IPv6 与模块设置
 
@@ -130,7 +130,7 @@ sudo bbr hy2 --apply --main-port 8443 --hop-ports 47000-50000 --dry-run
 
 ### 模块设置
 
-- 菜单 **15** 会写入 `/etc/modprobe.d/99-bbr-v3-pro-security.conf` 并尝试卸载 `esp4`、`esp6`、`rxrpc` 等模块，视内核配置处理 `algif_aead`。先确认 IPsec 等业务没有依赖这些模块。仅打开菜单不会应用黑名单。仓库另附[独立检测脚本](../cve_2026_31431_detector.py)，支持 `--json`。
+- 菜单 **15** 会写入 `/etc/modprobe.d/99-bbr-v3-pro-security.conf` 并尝试卸载 `esp4`、`esp6`、`rxrpc` 等模块，视内核配置处理 `algif_aead`。先确认 IPsec 等业务没有依赖这些模块。仅打开菜单不会应用黑名单。仓库另附[独立检测脚本](../cve_2026_31431_detector.py)，支持 `--help`、`--json` 和 `--strict`。默认成功完成检查返回 0。严格模式遇到高风险返回 2，没有高风险但存在不确定结果返回 3，其余正常结果返回 0。参数或执行错误返回 1，诊断写入标准错误。
 
 ## 回退与卸载
 
