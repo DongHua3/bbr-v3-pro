@@ -621,7 +621,7 @@ class TestBuildWorkflowDAGAndMatrix:
         """Verify concurrency and permissions."""
         assert "concurrency" in build_workflow_yaml
         conc = build_workflow_yaml["concurrency"]
-        assert conc.get("group") == "bbrv3-kernel-build"
+        assert all(key in conc["group"] for key in ("inputs.verify_only", "bbrv3-kernel-verify", "bbrv3-kernel-build"))
         # cancel-in-progress 按触发方式区分：手动触发掐掉旧任务，定时触发排队。
         # 单次构建实测 80~100 分钟，被中途取消既白烧机时，也可能让 Release
         # 只剩单架构的包。接受布尔值或引用了 workflow_dispatch 的表达式。
@@ -682,9 +682,14 @@ class TestBuildWorkflowDAGAndMatrix:
         )
         build_if = jobs["build"].get("if", "")
         assert "build_needed == 'true'" in build_if
-        # always() 保证 preflight 的 skipped 兄弟任务不会让 build 被隐式跳过，
-        # 真正的闸门由 build_needed 条件表达式决定。
-        assert "always()" in build_if
+        assert "kernel_commit != ''" in build_if
+        for name in ("build", "update-config-baseline"):
+            condition = jobs[name]["if"]
+            assert "always()" not in condition
+            assert "needs.preflight.result == 'success'" in condition
+        for name in ("cleanup", "update-config-baseline", "notify-failure"):
+            assert "!inputs.verify_only" in jobs[name]["if"]
+        assert "always()" in jobs["notify-failure"]["if"]
 
         # update-config-baseline needs [preflight, build]
         baseline_needs = jobs["update-config-baseline"].get("needs")

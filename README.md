@@ -97,7 +97,7 @@ TCP 拥塞控制   : bbr (v3)
 | --- | --- |
 | 更新 `bbr` 或升级自建内核 | **12** 更新脚本，**2** 安装内核。新内核需重启加载 |
 | 移除持久化调优 | **9** 或 `sudo bbr --clean`。部分运行参数会保留到重启 |
-| 回到发行版内核 | 先确认备用内核可以启动，再用 **10** 卸载自建内核 |
+| 回到发行版内核 | 先从发行版内核成功启动，再用 **10** 卸载自建内核。[引导恢复与卸载](./docs/operations.md#回退与卸载) |
 | 只卸载管理工具和调优配置 | **11**。自建内核与 Hy2 转发规则会保留 |
 
-[全部菜单与故障排查](./docs/operations.md) · [自行构建内核](./docs/build.md) · [反馈问题](https://github.com/DongHua3/bbr-v3-pro/issues) · [MIT 许可](./LICENSE)
+[变更记录](./CHANGELOG.md) · [全部菜单与故障排查](./docs/operations.md) · [自行构建内核](./docs/build.md) · [反馈问题](https://github.com/DongHua3/bbr-v3-pro/issues) · [MIT 许可](./LICENSE)

@@ -15,7 +15,7 @@ set -u
 #   主版本 不兼容变更（配置文件路径、CLI 参数语义、菜单编号调整）
 #   次版本 新增功能（新调优预设、新 CLI 参数、新检查项）
 #   修订号 缺陷修复、文案与显示修正
-BBR_SCRIPT_VERSION="2.4.0"
+BBR_SCRIPT_VERSION="2.4.1"
 
 # 源码加载守卫：仅在被 source 且显式设置 BBR_SOURCE_ONLY=1 时跳过顶层环境检查与入口执行
 # 直接运行脚本时设置 BBR_SOURCE_ONLY=1 无法绕过 root/发行版/架构检查。
@@ -44,7 +44,7 @@ SELF_UPDATED=0
 HY2_REV="a5fb38dcb90c361ea7b34bf1e0326a371c9c05a2"
 HY2_SHA256="0d0fb059800d9bb5c386ad8e5c8ab67f83e96fac4a253d6ef90fb7f516792aac"
 HY2_STANDALONE="/usr/local/sbin/hy2"
-HY2_CACHE_DIR="/var/lib/bbr-v3-pro"
+HY2_CACHE_DIR="${HY2_CACHE_DIR:-/var/lib/bbr-v3-pro}"
 
 # 校验 owner/repo 格式，防止环境变量注入非法 URL
 is_valid_github_repo() {
@@ -256,6 +256,26 @@ else
     SUDO="sudo"
 fi
 
+# 仅接受规范的普通文件路径，禁止通过目录软链接清理其他位置。
+safe_file_path() {
+    local path=$1 physical logical
+    [[ -n "$path" && "$path" != / && ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
+    physical=$(realpath -m -- "$path") && logical=$(realpath -ms -- "$path") &&
+        [[ "$physical" == "$logical" ]]
+}
+
+# 锁由最外层命令持有；子函数不重复获取，菜单等输入时不占锁。
+with_write_lock() (
+    local lock="${BBR_LOCK_FILE:-/run/bbr-v3-pro.lock}" fd
+    safe_file_path "$lock" || return 1
+    exec {fd}>>"$lock" || return 1
+    if ! flock -w "${BBR_LOCK_TIMEOUT:-10}" "$fd"; then
+        log_error "无法获取写锁 $lock，请检查 flock 或等待其他 bbr 操作结束。"
+        return 1
+    fi
+    "$@"
+)
+
 show_help() {
     echo "bbr-v3-pro v$BBR_SCRIPT_VERSION"
     echo "用法: $0 [选项]"
@@ -270,14 +290,14 @@ show_help() {
     echo "  --tune=ai-gateway          应用 AI 网关与跨洋全栈优化（推荐默认）"
     echo "  --tune=smart               应用智能 BDP 动态带宽优化（可配合 --bw= 与 --rtt=）"
     echo "  --tune=apac                应用亚太短链路低延迟优化"
-    echo "  --disable-ipv6             安全禁用 IPv6（含 SSH 防失联检测与可逆状态备份，保留 lo）"
+    echo "  --disable-ipv6             逐接口禁用 IPv6，保留 lo，SSH 状态不明时中止"
     echo "  --restore-ipv6             恢复禁用前的 IPv6 状态"
     echo "  --check-ports              检查关键端口占用状态"
     echo "  hy2 [参数]                 3x-ui Hysteria2 端口跳跃管理（也可用 --hy2）"
     echo "                             体检用 bbr hy2 --check，预览用 bbr hy2 --apply --dry-run"
-    echo "  --clean                    清空所有调优配置恢复出厂默认"
+    echo "  --clean                    撤销托管的持久化调优，部分运行值保留至重启"
     echo "  --mitigate-cve             应用 Dirty Frag 与 CVE-2026-31431 安全缓解 (写入黑名单并卸载高危模块)"
-    echo "  --uninstall-kernel         安全卸载 BBRv3 内核并回滚引导"
+    echo "  --uninstall-kernel         先从备用发行版内核启动，运行中或锁定的包禁止删除"
     echo "  --uninstall-all            卸载 bbr 与调优配置，保留 Hy2 转发和服务"
     echo "  --yes, -y                  无人值守自动确认（默认不立即重启）"
     echo "  --no-reboot                安装/卸载内核后不触发重启"
@@ -296,7 +316,7 @@ if (( ! BBR_SOURCED )); then
     fi
 
     # 信息类与自更新参数提前处理：不依赖 root 与发行版，支持任意参数顺序（如 --force --update）
-    if [[ $# -gt 0 ]]; then
+    if [[ $# -gt 0 ]]; then # 信息操作无需写锁
         _early_action=""
         _early_force=0
         _early_extra=()
@@ -334,7 +354,12 @@ if (( ! BBR_SOURCED )); then
                         log_error "与 --update 不兼容的额外参数: ${_early_extra[*]}"
                         exit 1
                     fi
-                    self_update "$_early_force"
+                    if (( EUID != 0 )) && is_valid_github_repo "$GITHUB_REPO"; then
+                        sudo bash "$0" "$@"
+                        exit $?
+                    fi
+                    is_valid_github_repo "$GITHUB_REPO" || { log_error "非法的仓库地址格式: $GITHUB_REPO"; exit 1; }
+                    with_write_lock self_update "$_early_force"
                     exit $?
                     ;;
             esac
@@ -385,33 +410,37 @@ PROC_BEANCOUNTERS="${PROC_BEANCOUNTERS:-/proc/user_beancounters}"
 PROC_INIT_ENVIRON="${PROC_INIT_ENVIRON:-/proc/1/environ}"
 DOCKERENV_PATH="${DOCKERENV_PATH:-/.dockerenv}"
 CONTAINERENV_PATH="${CONTAINERENV_PATH:-/run/.containerenv}"
-_BBR_APT_BACKUP_DIR=""
+SSHD_CONFIG_D_DIR="${SSHD_CONFIG_D_DIR:-/etc/ssh/sshd_config.d}"
+IPV6_CONF_DIR="${IPV6_CONF_DIR:-/proc/sys/net/ipv6/conf}"
+GRUB_DEFAULT_PATH="${GRUB_DEFAULT_PATH:-/etc/default/grub}"
+FSTAB_PATH="${FSTAB_PATH:-/etc/fstab}"
+APT_SOURCES_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
 
-_restore_apt_sources_dir() {
-    local backup_dir="${1:-$_BBR_APT_BACKUP_DIR}"
-    [[ -n "$backup_dir" && -d "$backup_dir" ]] || return 0
-    local restore_failed=0 f
-    for f in "$backup_dir"/*; do
-        [[ -e "$f" ]] || continue
-        if ! mv -f "$f" /etc/apt/sources.list.d/ 2>/dev/null; then
-            restore_failed=$((restore_failed + 1))
-            log_error "未能恢复源文件: $(basename "$f")"
+# 不移动系统源文件。仅当 Caddy 源出错时用私有目录重试。
+apt_refresh() (
+    local tmp f out deadline=$((SECONDS + 60)) filtered=0
+    local -a opts=(-o APT::Update::Error-Mode=any)
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    trap 'exit 130' HUP INT TERM
+    while :; do
+        if out=$(LC_ALL=C apt-get "${opts[@]}" update 2>&1); then return 0; fi
+        printf '%s\n' "$out" >&2
+        if grep -Eq 'Could not get lock|Unable to acquire.*lock|Unable to lock directory' <<< "$out"; then
+            (( SECONDS < deadline )) || return 1
+            sleep 1
+        elif (( !filtered )) && grep -qi 'caddy' <<< "$out"; then
+            filtered=1
+            for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources; do
+                [[ -f "$f" && "${f##*/}" != caddy* ]] || continue
+                cp -L -- "$f" "$tmp/" || return 1
+            done
+            opts+=(-o "Dir::Etc::sourceparts=$tmp" -o APT::Get::List-Cleanup=false)
+        else
+            return 1
         fi
     done
-    if (( restore_failed > 0 )); then
-        log_warn "有 $restore_failed 个源文件未能自动恢复，备份保留在: $backup_dir"
-        log_warn "请手工移动到 /etc/apt/sources.list.d/ 后执行 apt-get update。"
-    else
-        rmdir "$backup_dir" 2>/dev/null || true
-        log_info "已恢复被临时移开的第三方源文件。"
-    fi
-    _BBR_APT_BACKUP_DIR=""
-}
-
-_restore_apt_sources_on_interrupt() {
-    _restore_apt_sources_dir "$_BBR_APT_BACKUP_DIR"
-    exit 130
-}
+)
 
 # 依赖修复与检查
 check_and_install_deps() {
@@ -440,46 +469,8 @@ check_and_install_deps() {
 
         log_info "检测到缺失必要依赖包: ${unique_pkgs[*]}，正在自动安装..."
         
-        # 检查并释放可能被残留进程占用的 dpkg / apt 锁
-        if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; then
-            log_warn "检测到 apt/dpkg 锁被占用，正在等待释放..."
-            sleep 2
-        fi
-
-        export DEBIAN_FRONTEND=noninteractive
-        if ! apt-get update; then
-            # 某些第三方源（如 Caddy 官方源）在部分网络环境下会拖垮整个
-            # apt-get update。这里临时【移开】这些源重试，随后立即恢复 ——
-            # 绝不静默删除用户的软件源，那会让用户后续收不到该软件的安全更新。
-            log_warn "apt-get update 出现错误，尝试临时移开第三方源后重试..."
-            local caddy_backup
-            caddy_backup="$(mktemp -d /tmp/bbr-apt-sources-backup.XXXXXX)"
-            _BBR_APT_BACKUP_DIR="$caddy_backup"
-            trap '_restore_apt_sources_on_interrupt' INT TERM
-            local moved=0 f
-            for f in /etc/apt/sources.list.d/caddy*.list /etc/apt/sources.list.d/caddy*.sources; do
-                [[ -f "$f" ]] || continue
-                if mv "$f" "$caddy_backup/" 2>/dev/null; then
-                    moved=$((moved + 1))
-                fi
-            done
-
-            if (( moved > 0 )); then
-                log_info "已临时移开 $moved 个第三方源文件，重试 apt-get update..."
-            fi
-            apt-get update || true
-
-            # 无论如何都恢复：这些是用户的合法软件源
-            if (( moved > 0 )); then
-                _restore_apt_sources_dir "$caddy_backup"
-            else
-                rmdir "$caddy_backup" 2>/dev/null || true
-                _BBR_APT_BACKUP_DIR=""
-            fi
-            trap - INT TERM
-        fi
-
-        if ! apt-get install -y "${unique_pkgs[@]}"; then
+        apt_refresh || { log_error "软件源更新失败或锁等待超时，未安装依赖。"; return 1; }
+        if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y "${unique_pkgs[@]}"; then
             log_error "自动安装依赖失败，请手动排查 apt 软件源后重试。"
             exit 1
         fi
@@ -597,13 +588,17 @@ ensure_security_rule() {
     fi
 }
 
+module_loaded() {
+    lsmod 2>/dev/null | awk -v name="${1//-/_}" '$1==name {found=1} END {exit !found}'
+}
+
 apply_security_mitigations() {
     local unload_modules="${1:-0}"
     local changed=0 managed_marker="# Managed by bbr-v3-pro"
 
     $SUDO touch "$SECURITY_MODPROBE_CONF" 2>/dev/null || {
         log_warn "无法写入 $SECURITY_MODPROBE_CONF，跳过安全缓解。"
-        return 0
+        return 1
     }
 
     if ! grep -Fqx "$managed_marker" "$SECURITY_MODPROBE_CONF" 2>/dev/null; then
@@ -640,7 +635,7 @@ apply_security_mitigations() {
     if (( unload_modules )); then
         local mod
         for mod in esp4 esp6 rxrpc algif_aead; do
-            if lsmod 2>/dev/null | grep -q "^${mod}"; then
+            if module_loaded "$mod"; then
                 if $SUDO modprobe -r "$mod" 2>/dev/null; then
                     log_info "已卸载模块 $mod，当前会话缓解已生效。"
                 else
@@ -742,20 +737,98 @@ get_safe_memory_limits() {
 
 # 段标记不配对（文件被截断）时拒绝改写，避免静默吞掉后续内容
 assert_sysctl_sections_intact() {
-    local open
-    [[ -f "$SYSCTL_CONF" ]] || return 0
-    open=$($SUDO awk '/^# >>> /{n++} /^# <<< /{n--} END{print n+0}' "$SYSCTL_CONF" 2>/dev/null || echo 0)
-    if (( open != 0 )); then
-        log_error "$SYSCTL_CONF 段标记不配对（${open} 个段未闭合），已跳过改写以免丢内容。"
-        log_info "请检查该文件，或删除后让脚本重建：rm -f $SYSCTL_CONF"
-        return 1
-    fi
-    return 0
+    [[ -e "$SYSCTL_CONF" ]] || return 0
+    awk '
+        /^# >>> / { if (s || NF!=3 || seen[$3]++ || $3!~/^(tune|qdisc)$/) exit 1; s=$3; next }
+        /^# <<< / { if (!s || NF!=3 || $3!=s) exit 1; s=""; next }
+        s && /^[[:space:]]*[^#[:space:]][^=]*=/ {
+            k=$0; sub(/=.*/, "", k); gsub(/[[:space:]]/, "", k)
+            if (keys[k]++) exit 1
+        }
+        END { if (s) exit 1 }
+    ' "$SYSCTL_CONF" || { log_error "配置段标记或键重复，请检查 $SYSCTL_CONF"; return 1; }
 }
 
-# ==============================================================================
-#  虚拟化与容器型 VPS 检测 (OpenVZ / LXC 拦截，防止共享内核环境下换核失败)
-# ==============================================================================
+# 在当前操作内登记每个目标文件的原始内容和最后写入的摘要。
+# 回滚仅触及仍与本次写入一致的文件，保留并发的外部修改。
+NET_TX=""
+net_digest() {
+    if [[ ! -e "$1" ]]; then echo absent; else sha256sum < "$1"; fi
+}
+
+net_save() {
+    local f=$1
+    safe_file_path "$f" || return 1
+    [[ -n "$NET_TX" ]] || return 0
+    if [[ -n "${tx_id[$f]:-}" ]]; then
+        [[ "$(net_digest "$f")" == "${tx_after[$f]}" ]]
+        return
+    fi
+    local n=${#tx_files[@]}
+    if [[ -e "$f" ]]; then cp -p -- "$f" "$NET_TX/$n" || return 1; fi
+    tx_files+=("$f")
+    tx_id[$f]=$((n+1))
+    tx_after[$f]=$(net_digest "$f")
+}
+
+net_write() {
+    net_save "$1" && atomic_write "$1" || return 1
+    if [[ -n "$NET_TX" ]]; then tx_after[$1]=$(net_digest "$1"); fi
+}
+
+net_remove() {
+    [[ -e "$1" || -L "$1" ]] || return 0
+    net_save "$1" && rm -f -- "$1" || return 1
+    if [[ -n "$NET_TX" ]]; then tx_after[$1]=absent; fi
+}
+
+net_finish() {
+    local rc=$1 i f key failed=0
+    trap - EXIT HUP INT TERM
+    if (( rc )); then
+        for ((i=${#tx_files[@]}-1;i>=0;i--)); do
+            f=${tx_files[i]}
+            if ! safe_file_path "$f" || [[ "$(net_digest "$f")" != "${tx_after[$f]}" ]]; then
+                log_warn "$f 已被外部修改，保留现场。"; failed=1
+            elif [[ -f "$NET_TX/$i" ]]; then
+                atomic_write "$f" < "$NET_TX/$i" && chmod --reference="$NET_TX/$i" "$f" || failed=1
+            else
+                rm -f -- "$f" || failed=1
+            fi
+        done
+        for key in "${!tx_new[@]}"; do
+            [[ "$(sysctl -n "$key" 2>/dev/null)" == "${tx_new[$key]}" ]] || continue
+            sysctl -w "$key=${tx_old[$key]}" >/dev/null || failed=1
+        done
+    fi
+    if (( failed )); then log_error "回滚不完整，请检查 $NET_TX"; else rm -rf -- "$NET_TX"; fi
+    exit "$rc"
+}
+
+network_transaction() (
+    local -a tx_files=()
+    local -A tx_id=() tx_after=() tx_old=() tx_new=()
+    local key PENDING_QDISC=""
+    NET_TX=$(mktemp -d) || return 1
+    trap 'net_finish $?' EXIT
+    trap 'exit 130' HUP INT TERM
+    assert_sysctl_sections_intact || return 1
+    "$@" || return 1
+    for key in "${!tx_new[@]}"; do
+        if [[ "$(sysctl -n "$key" 2>/dev/null)" != "${tx_new[$key]}" ]]; then
+            log_error "最终回读失败：$key"; return 1
+        fi
+    done
+    if [[ -n "$PENDING_QDISC" ]]; then
+        apply_qdisc_to_active_interfaces "$PENDING_QDISC" || {
+            log_warn "部分网卡未切换，默认值已持久化。请逐个核对出口。"
+            report_qdisc_application "$PENDING_QDISC"
+            trap - EXIT; rm -rf -- "$NET_TX"; return 1
+        }
+        report_qdisc_application "$PENDING_QDISC"
+    fi
+)
+
 detect_virtualization_type() {
     local virt=""
     if command -v systemd-detect-virt >/dev/null 2>&1; then
@@ -918,11 +991,7 @@ count_sysctl_overrides() {
 neutralize_sysctl_conf_conflicts() {
     local section_content="${1:-}"
 
-    # 1. 迁移与清理旧版本 bbr-v3-pro 文件（99-bbr-v3-pro.conf -> 99-z-bbr-v3-pro.conf）
-    if [[ -f "${OLD_SYSCTL_CONF:-}" && "${OLD_SYSCTL_CONF:-}" != "${SYSCTL_CONF:-}" ]]; then
-        $SUDO rm -f "$OLD_SYSCTL_CONF" 2>/dev/null || true
-    fi
-
+    # 旧版配置可能混有管理员设置，与其他文件一样仅归档冲突行。
     # 2. 按本次写入段构造需要中和的键集合（避免波及跳过项或其他未改动参数）
     local keys_regex=""
     if (( $# >= 1 )); then
@@ -944,11 +1013,11 @@ neutralize_sysctl_conf_conflicts() {
 
     (( ${#target_files[@]} == 0 )) && return 0
 
-    local target_file found=0
+    local target_file found=0 changed
     for target_file in "${target_files[@]}"; do
-        [[ -w "$target_file" ]] || continue
-        if grep -Eq "^[[:space:]]*(${keys_regex})[[:space:]]*=" "$target_file" 2>/dev/null; then
-            $SUDO sed -i -E "s/^([[:space:]]*(${keys_regex})[[:space:]]*=.*)$/# [bbr-v3-pro override] \1/" "$target_file" 2>/dev/null || true
+        if grep -Eq "^[[:space:]]*(${keys_regex})[[:space:]]*=" "$target_file"; then
+            changed=$(sed -E "s/^([[:space:]]*(${keys_regex})[[:space:]]*=.*)$/# [bbr-v3-pro override] \1/" "$target_file") || return 1
+            net_write "$target_file" <<< "$changed" || return 1
             found=$((found + 1))
         fi
     done
@@ -967,52 +1036,34 @@ neutralize_sysctl_conf_conflicts() {
 # tune 段整个截断"就是这么发生的，正好毁掉本机制要保护的东西。
 # 正确做法是用 skip 标志在流式处理中跳过目标段，其余内容原样保留。
 replace_sysctl_section() {
-    local section="$1" tmp content
-    $SUDO touch "$SYSCTL_CONF" || return 1
-    assert_sysctl_sections_intact || return 1
-
-    tmp="$(mktemp)"
-    content="$(cat)"
-
-    {
-        $SUDO awk -v s="$section" '
-            $0 == "# >>> " s { skip = 1; next }
-            $0 == "# <<< " s { skip = 0; next }
-            !skip { print }
-        ' "$SYSCTL_CONF"
-        echo "# >>> $section"
-        printf '%s\n' "$content"
-        echo "# <<< $section"
-    } > "$tmp"
-
-    if ! $SUDO cp "$tmp" "$SYSCTL_CONF"; then
-        rm -f "$tmp"
-        log_error "写入 $SYSCTL_CONF 失败。"
-        return 1
-    fi
-    rm -f "$tmp"
-    neutralize_sysctl_conf_conflicts "$content"
-    return 0
+    local section="$1" content next original=/dev/null
+    if [[ -z "$NET_TX" ]]; then network_transaction replace_sysctl_section "$section"; return; fi
+    [[ ! -e "$SYSCTL_CONF" ]] || original=$SYSCTL_CONF
+    content=$(cat) || return 1
+    next=$(awk -v s="$section" '
+        $0 == "# >>> " s {skip=1; next}
+        $0 == "# <<< " s {skip=0; next}
+        !skip {print}
+    ' "$original") || return 1
+    [[ -z "$next" ]] || next+=$'\n'
+    next+="# >>> $section"$'\n'"$content"$'\n'"# <<< $section"
+    net_write "$SYSCTL_CONF" <<< "$next" || return 1
+    assert_sysctl_sections_intact && neutralize_sysctl_conf_conflicts "$content"
 }
 
-# ==============================================================================
-#  sysctl 写入校验
-#  原实现全部是 `sysctl -w xxx=yyy >/dev/null 2>&1`，失败被静默吞掉，
-#  用户会看到"已生效"但实际未生效。这里统一改为写入 + 回读比对。
-# ==============================================================================
 SYSCTL_FAILURES=0
 SYSCTL_FAIL_KEYS=""
 
-# 把任意空白序列（空格/制表符）压成单个空格并去掉首尾空白。
-# 必需：sysctl -n 对多值参数（tcp_rmem/tcp_wmem/tcp_mem）输出的是【制表符】
-# 分隔，而写入时用的是空格。只做 tr -s ' ' 不会处理制表符，会造成
-# "数值完全相同却判定为未采纳" 的假阴性。
 sysctl_norm() {
     printf '%s' "$1" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//'
 }
 
 sysctl_apply_verify() {
     local key="$1" val="$2" want got
+    if [[ -n "$NET_TX" && -z "${tx_old[$key]+x}" ]]; then
+        tx_old[$key]=$(sysctl -n "$key" 2>/dev/null) || {
+            SYSCTL_FAILURES=$((SYSCTL_FAILURES+1)); SYSCTL_FAIL_KEYS+=" $key"; return 1; }
+    fi
     if ! $SUDO sysctl -w "$key=$val" >/dev/null 2>&1; then
         SYSCTL_FAILURES=$((SYSCTL_FAILURES + 1))
         SYSCTL_FAIL_KEYS="${SYSCTL_FAIL_KEYS} ${key}"
@@ -1020,7 +1071,9 @@ sysctl_apply_verify() {
         return 1
     fi
     want="$(sysctl_norm "$val")"
-    got="$(sysctl_norm "$(sysctl -n "$key" 2>/dev/null || true)")"
+    got=$(sysctl -n "$key" 2>/dev/null || true)
+    if [[ -n "$NET_TX" ]]; then tx_new[$key]=$got; fi
+    got=$(sysctl_norm "$got")
     if [[ "$got" != "$want" ]]; then
         SYSCTL_FAILURES=$((SYSCTL_FAILURES + 1))
         SYSCTL_FAIL_KEYS="${SYSCTL_FAIL_KEYS} ${key}"
@@ -1073,37 +1126,65 @@ apply_safe_tcp_mem() {
 # somaxconn 是全系统 listen backlog 上限，影响同机所有服务（Caddy/Nginx/Redis）。
 # 只在系统当前值偏小时提高；若当前值已经更高，则运行态不动、持久化也不写死，
 # 避免重启后把系统降到 4096。
-apply_safe_somaxconn() {
-    local cur
-    SKIP_SOMAXCONN=0
-    cur="$(sysctl -n net.core.somaxconn 2>/dev/null || echo 128)"
-    if [[ "$cur" =~ ^[0-9]+$ ]] && (( cur >= 4096 )); then
-        log_info "net.core.somaxconn 当前为 ${cur}，已不低于 4096，保持不变（也不会写入配置文件）。"
-        SKIP_SOMAXCONN=1
-        return 0
-    fi
-    sysctl_apply_verify net.core.somaxconn 4096
+sysctl_conf_manages_key() {
+    [[ -f "$SYSCTL_CONF" ]] || return 1
+    awk -F= -v key="$1" '
+      /^# >>> tune$/ {inside=1;next}
+      /^# <<< tune$/ {inside=0}
+      inside && NF==2 {
+        gsub(/[[:space:]]/,"",$1); sub(/[[:space:]#]*#.*/,"",$2); gsub(/[[:space:]]/,"",$2)
+        if ($1==key && $2~/^[0-9]+$/) {print $2; found=1}
+      }
+      END {exit !found}' "$SYSCTL_CONF"
 }
 
-# tcp_max_syn_backlog 是 TCP 半连接 (SYN) 队列上限；小内存机器默认往往仅 128，
-# 遇高并发短连接或测速探针极易丢包。同样遵循只升不降原则。
-apply_safe_syn_backlog() {
-    local cur target="${TARGET_SYN_BACKLOG:-4096}"
-    SKIP_SYN_BACKLOG=0
-    cur="$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 128)"
-    if [[ "$cur" =~ ^[0-9]+$ ]] && (( cur >= target )); then
-        log_info "net.ipv4.tcp_max_syn_backlog 当前为 ${cur}，已不低于 ${target}，保持不变（也不会写入配置文件）。"
-        SKIP_SYN_BACKLOG=1
-        return 0
+guard_limit() {
+    local key=$1 target=$2 skip=$3 value=$4 current old f external=0 restored
+    printf -v "$skip" 1
+    if ! current=$(sysctl -n "$key") || [[ ! "$current" =~ ^[0-9]+$ ]]; then
+        SYSCTL_FAILURES=$((SYSCTL_FAILURES+1)); SYSCTL_FAIL_KEYS+=" $key"; return 1
     fi
-    sysctl_apply_verify net.ipv4.tcp_max_syn_backlog "$target"
+    old=$(sysctl_conf_manages_key "$key" || :)
+    while read -r f; do
+        [[ -f "$f" ]] || continue
+        if awk -v key="$key" -v t="$target" '
+            {sub(/^# \[bbr-v3-pro override\] /,""); sub(/#.*/,""); gsub(/[[:space:]]/,""); split($0,p,"=")}
+            p[1]==key && p[2]~/^[0-9]+$/ && p[2]+0>=t {found=1}
+            END {exit !found}' "$f"; then
+            external=1
+            if grep -Fq '# [bbr-v3-pro override]' "$f"; then
+                restored=$(awk -v k="$key" -v t="$target" '
+                    /^# \[bbr-v3-pro override\] / {
+                        line=$0; sub(/^# \[bbr-v3-pro override\] /,"",line); split(line,a,"="); gsub(/[[:space:]]/,"",a[1])
+                        if(a[1]==k && a[2]+0>=t) $0=line
+                    } {print}' "$f") || return 1
+                net_write "$f" <<< "$restored" || return 1
+            fi
+        fi
+    done < <(collect_unique_other_sysctl_files)
+    if (( 10#$current < target )); then
+        sysctl_apply_verify "$key" "$target" || return 1
+    elif [[ -z "$old" ]]; then return 0
+    elif (( 10#$current > target )); then target=$old
+    fi
+    (( external == 0 )) || return 0
+    printf -v "$value" '%s' "$target"
+    printf -v "$skip" 0
+}
+
+apply_safe_somaxconn() {
+    guard_limit net.core.somaxconn 4096 SKIP_SOMAXCONN SAVE_SOMAXCONN
+}
+
+apply_safe_syn_backlog() {
+    guard_limit net.ipv4.tcp_max_syn_backlog "${TARGET_SYN_BACKLOG:-4096}" SKIP_SYN_BACKLOG SAVE_SYN
 }
 
 # 条件式 conntrack 调优：仅当内核已加载/激活 nf_conntrack（如启用了 NAT、
 # UFW、Docker 或 Hy2 端口跳跃）时才扩容连接追踪表并收紧超时；
 # 纯直连未加载该模块时不强行加载，保持零额外内核开销。
 apply_safe_conntrack() {
-    local cur_ct target_ct="${TARGET_CONNTRACK_MAX:-65536}"
+    local target_ct="${TARGET_CONNTRACK_MAX:-65536}"
     CONNTRACK_ACTIVE=0
     SKIP_CONNTRACK_MAX=0
     CONNTRACK_TIMEOUT_LINES=""
@@ -1111,18 +1192,11 @@ apply_safe_conntrack() {
     if [[ ! -r "${CONNTRACK_PROC_DIR}/nf_conntrack_max" ]] \
         && ! sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
         log_info "未检测到 nf_conntrack（当前未启用 NAT/连接追踪），已跳过连接表调优（保持零额外开销）。"
-        $SUDO rm -f "$CONNTRACK_MODULES_CONF"
         return 0
     fi
 
     CONNTRACK_ACTIVE=1
-    cur_ct="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || cat "${CONNTRACK_PROC_DIR}/nf_conntrack_max" 2>/dev/null || echo 0)"
-    if [[ "$cur_ct" =~ ^[0-9]+$ ]] && (( cur_ct >= target_ct )); then
-        log_info "net.netfilter.nf_conntrack_max 当前为 ${cur_ct}，已不低于 ${target_ct}，保持不变（也不会写入配置文件）。"
-        SKIP_CONNTRACK_MAX=1
-    else
-        sysctl_apply_verify net.netfilter.nf_conntrack_max "$target_ct"
-    fi
+    guard_limit net.netfilter.nf_conntrack_max "$target_ct" SKIP_CONNTRACK_MAX SAVE_CT || return 1
 
     # 收紧残留半开/TIME_WAIT/旧端口跳跃 UDP 超时，加快释放槽位
     local pair key val
@@ -1134,20 +1208,21 @@ apply_safe_conntrack() {
         key="${pair%%=*}"
         val="${pair#*=}"
         if sysctl -n "$key" >/dev/null 2>&1; then
-            if sysctl_apply_verify "$key" "$val"; then
-                if [[ -n "$CONNTRACK_TIMEOUT_LINES" ]]; then
-                    CONNTRACK_TIMEOUT_LINES+=$'\n'
-                fi
-                CONNTRACK_TIMEOUT_LINES+="${key} = ${val}"
-            fi
+            sysctl_apply_verify "$key" "$val" || return 1
+        elif ! val=$(sysctl_conf_manages_key "$key"); then
+            continue
         fi
+        CONNTRACK_TIMEOUT_LINES+="${CONNTRACK_TIMEOUT_LINES:+$'\n'}${key} = ${val}"
     done
 
     # 若 nf_conntrack 以模块编译，则声明开机加载，防止重启后 sysctl 早于 iptables 执行而忽略调优
-    if modinfo nf_conntrack >/dev/null 2>&1 || lsmod 2>/dev/null | grep -q '^nf_conntrack\b'; then
-        echo "nf_conntrack" | $SUDO tee "$CONNTRACK_MODULES_CONF" >/dev/null
+    if [[ -f "$CONNTRACK_MODULES_CONF" && "$(cat "$CONNTRACK_MODULES_CONF")" != nf_conntrack ]]; then
+        log_error "保留自定义模块配置：$CONNTRACK_MODULES_CONF"; return 1
+    fi
+    if modinfo nf_conntrack >/dev/null 2>&1 || module_loaded nf_conntrack; then
+        net_write "$CONNTRACK_MODULES_CONF" <<< nf_conntrack || return 1
     else
-        $SUDO rm -f "$CONNTRACK_MODULES_CONF"
+        net_remove "$CONNTRACK_MODULES_CONF" || return 1
     fi
     return 0
 }
@@ -1158,12 +1233,12 @@ emit_guarded_tune_lines() {
     if (( ${SKIP_SOMAXCONN:-0} )); then
         echo "# net.core.somaxconn 保持不变（系统当前值已不低于 4096，本次未改动）"
     else
-        echo "net.core.somaxconn = 4096"
+        echo "net.core.somaxconn = ${SAVE_SOMAXCONN:-4096}"
     fi
     if (( ${SKIP_SYN_BACKLOG:-0} )); then
         echo "# net.ipv4.tcp_max_syn_backlog 保持不变（系统当前值已不低于 ${TARGET_SYN_BACKLOG:-4096}，本次未改动）"
     else
-        echo "net.ipv4.tcp_max_syn_backlog = ${TARGET_SYN_BACKLOG:-4096}"
+        echo "net.ipv4.tcp_max_syn_backlog = ${SAVE_SYN:-4096}"
     fi
     if (( ${SKIP_TCP_MEM:-0} )); then
         echo "# net.ipv4.tcp_mem 保持不变（物理内存偏小，本次未改动）"
@@ -1174,11 +1249,15 @@ emit_guarded_tune_lines() {
         if (( ${SKIP_CONNTRACK_MAX:-0} )); then
             echo "# net.netfilter.nf_conntrack_max 保持不变（系统当前值已不低于 ${TARGET_CONNTRACK_MAX:-65536}，本次未改动）"
         else
-            echo "net.netfilter.nf_conntrack_max = ${TARGET_CONNTRACK_MAX:-65536}"
+            echo "net.netfilter.nf_conntrack_max = ${SAVE_CT:-65536}"
         fi
         if [[ -n "${CONNTRACK_TIMEOUT_LINES:-}" ]]; then
             printf '%s\n' "$CONNTRACK_TIMEOUT_LINES"
         fi
+    elif [[ -f "$SYSCTL_CONF" ]]; then
+        # 模块暂不可用时不接管新键，也不丢弃上次已持久化的值。
+        awk '/^# >>> tune$/ {inside=1} /^# <<< tune$/ {inside=0}
+             inside && /^[[:space:]]*net\.netfilter\.nf_conntrack_[a-z_]+[[:space:]]*=[[:space:]]*[0-9]+[[:space:]]*(#.*)?$/ {print}' "$SYSCTL_CONF"
     fi
 }
 
@@ -1186,23 +1265,11 @@ emit_guarded_tune_lines() {
 load_qdisc_module() {
     local qdisc_name="$1"
     local module_name="sch_$qdisc_name"
-    local prev current
-
-    if ! lsmod 2>/dev/null | grep -q "^${module_name//-/_}"; then
+    if ! module_loaded "$module_name"; then
         $SUDO modprobe "$module_name" 2>/dev/null || true
     fi
-
-    # 探测方式：先记下原值，写入目标值确认被采纳，再写回原值。
-    # 不使用 sysctl_apply_verify，避免把探测失败计入 SYSCTL_FAILURES。
-    prev="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-    if ! $SUDO sysctl -w net.core.default_qdisc="$qdisc_name" >/dev/null 2>&1; then
-        return 1
-    fi
-    current="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-    [[ -n "$prev" ]] && $SUDO sysctl -w net.core.default_qdisc="$prev" >/dev/null 2>&1 || true
-
-    [[ "$current" == "$qdisc_name" ]] && return 0
-    return 1
+    # 内建调度器可能没有模块，由随后的 sysctl 写入与读回确认可用性。
+    return 0
 }
 
 # ==============================================================================
@@ -1230,53 +1297,64 @@ persist_qdisc_module() {
     local qdisc="$1"
     local module_name="sch_$qdisc"
 
+    if [[ -f "$MODULES_CONF" && ! "$(cat "$MODULES_CONF")" =~ ^sch_(fq|cake|fq_codel|fq_pie)$ ]]; then
+        log_error "保留自定义模块配置：$MODULES_CONF"; return 1
+    fi
     # fq 为内核内置，无需声明；同时清理可能残留的旧声明
     if [[ "$qdisc" == "fq" ]]; then
-        $SUDO rm -f "$MODULES_CONF"
+        net_remove "$MODULES_CONF" || return 1
         return 0
     fi
 
     # 确认模块确实存在再写，避免写入一个加载不了的条目
-    if modinfo "$module_name" >/dev/null 2>&1 || lsmod 2>/dev/null | grep -q "^${module_name//-/_}"; then
-        echo "$module_name" | $SUDO tee "$MODULES_CONF" >/dev/null
+    if modinfo "$module_name" >/dev/null 2>&1 || module_loaded "$module_name"; then
+        net_write "$MODULES_CONF" <<< "$module_name" || return 1
         log_info "已声明开机加载模块: $module_name ($MODULES_CONF)"
     else
         # 可能是内置或该内核不支持，清理旧声明并如实说明
-        $SUDO rm -f "$MODULES_CONF"
+        net_remove "$MODULES_CONF" || return 1
         log_warn "$module_name 不可作为模块加载（可能内置或内核不支持），未写入开机加载声明。"
     fi
     return 0
 }
 
 # 把出口网卡的 root qdisc 替换为指定算法。
-# 失败时从 sysctl 读取实际生效值并写回，避免把网卡队列留在中间状态。
-# 返回 1 仅在"所有网卡都替换失败且回写也未成功"时发生。
+# 只有内核默认、无自定义句柄的简单队列允许替换。多出口逐个报告。
 apply_qdisc_to_active_interfaces() {
-    local qdisc="$1" iface rc applied=0 total=0
-    if ! command -v tc >/dev/null 2>&1; then
-        log_warn "缺少 tc(iproute2)，跳过网卡队列即时切换；重启后由 default_qdisc 生效。"
-        return 0
-    fi
-
-    while IFS= read -r iface; do
+    local qdisc=$1 iface before after prev handle filters classes failures=0
+    command -v tc >/dev/null || { log_warn "缺少 tc，仅设置默认队列。"; return 0; }
+    while read -r iface; do
         [[ -n "$iface" ]] || continue
-        total=$((total + 1))
-        if $SUDO tc qdisc replace dev "$iface" root "$qdisc" >/dev/null 2>&1; then
-            log_info "网卡 $iface 的 root qdisc 已即时切换为 $qdisc"
-            applied=$((applied + 1))
+        before=$(tc qdisc show dev "$iface") || { failures=1; continue; }
+        read -r _ prev handle _ <<< "$before"
+        if [[ "$before" == *$'\n'* || "$before" != *" root "* || "$handle" != 0: ||
+              ! "$prev" =~ ^(fq|fq_codel|pfifo_fast)$ ]]; then
+            log_warn "保留 $iface 的自定义或多队列配置：$before"; continue
+        fi
+        [[ "$prev" != "$qdisc" ]] || continue
+        # handle 0: 也可能带限速或非默认参数，单凭类型无法重建。
+        if [[ ! "$before" =~ [[:space:]]root([[:space:]]+refcnt[[:space:]]+[0-9]+)?[[:space:]]*$ ]]; then
+            log_warn "保留 $iface 的队列参数：$before"; continue
+        fi
+        filters=$(tc filter show dev "$iface" root) && classes=$(tc class show dev "$iface") ||
+            { log_warn "无法核对 $iface 层级，保留原配置。"; continue; }
+        if [[ -n "$filters$classes" ]]; then log_warn "保留 $iface 的过滤器与类别。"; continue; fi
+        if tc qdisc replace dev "$iface" root "$qdisc" &&
+            after=$(tc qdisc show dev "$iface") && [[ "$after" == "qdisc $qdisc "*" root "* ]]; then
+            log_info "$iface 已切换为 $qdisc"
         else
-            log_warn "网卡 $iface 切换 $qdisc 失败，正在恢复原队列..."
-            rc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-            [[ -n "$rc" ]] && $SUDO tc qdisc replace dev "$iface" root "$rc" >/dev/null 2>&1 || true
+            failures=1
+            after=$(tc qdisc show dev "$iface") || { log_warn "$iface 无法回读，请检查。"; continue; }
+            if [[ "$after" == "$before" ]]; then log_warn "$iface 切换失败，原队列未变。"
+            elif [[ "$after" == "qdisc $qdisc "*" root "* && "$after" != *$'\n'* ]]; then
+                if ! tc qdisc replace dev "$iface" root "$prev" ||
+                    ! after=$(tc qdisc show dev "$iface") || [[ "$after" != "$before" ]]; then
+                    log_error "$iface 恢复 $prev 后未通过核验，请检查 tc qdisc show dev $iface"
+                fi
+            else log_warn "$iface 队列状态已变化，请人工核对。"; fi
         fi
     done < <(get_default_route_ifaces)
-
-    if (( total == 0 )); then
-        log_warn "未找到默认路由出口网卡，跳过队列即时切换（重启后由 default_qdisc 生效）。"
-        return 0
-    fi
-    (( applied > 0 )) && return 0
-    return 1
+    return "$failures"
 }
 
 # 回读网卡实际队列，并区分"sysctl 已生效"与"网卡已切换"两个层次
@@ -1297,13 +1375,14 @@ report_qdisc_application() {
 
     if (( matched == 0 )); then
         log_warn "网卡层未即时切换：内核参数 default_qdisc 已生效，但既有队列要到网卡重置或重启后才替换。"
-        log_warn "如需立即强制：$SUDO tc qdisc replace dev <网卡> root $qdisc"
+        log_warn "自定义、分层和多队列设备请保留原有策略。"
     fi
     return 0
 }
 
 # 应用拥塞控制算法与队列
 apply_bbr_and_qdisc() {
+    if [[ -z "$NET_TX" ]]; then network_transaction apply_bbr_and_qdisc "$@"; return; fi
     local algo="${1:-bbr}"
     local qdisc="${2:-fq}"
     local defer_finalize="${3:-0}"
@@ -1317,9 +1396,10 @@ apply_bbr_and_qdisc() {
     sysctl_apply_verify net.ipv4.tcp_congestion_control "$algo"
 
     # 网卡层即时生效（sysctl 只影响新建队列）
-    apply_qdisc_to_active_interfaces "$qdisc" || log_warn "网卡队列即时切换失败，重启后由 default_qdisc 生效。"
+    PENDING_QDISC="$qdisc"
 
     # 算法只写 qdisc 段，不触碰 tune 段（调优参数会原样保留）
+    (( SYSCTL_FAILURES == 0 )) || { sysctl_report; return 1; }
     replace_sysctl_section "qdisc" <<EOF || return 1
 # bbr-v3-pro: congestion control & qdisc
 net.core.default_qdisc = $qdisc
@@ -1331,17 +1411,13 @@ EOF
     # cake / fq_codel / fq_pie 均为模块（=m），若不在 modules-load.d 中
     # 声明，重启后 systemd-sysctl 应用 default_qdisc 时模块可能尚未加载，
     # 该行会被忽略，队列静默回退到默认值 —— 表现为"设置成功但重启后失效"。
-    persist_qdisc_module "$qdisc"
+    persist_qdisc_module "$qdisc" || return 1
 
     if (( defer_finalize )); then
-        report_qdisc_application "$qdisc"
         return 0
     fi
 
-    $SUDO sysctl --system >/dev/null 2>&1
-    local report_rc=0
-    sysctl_report || report_rc=$?
-    report_qdisc_application "$qdisc"
+    sysctl_report || return 1
 
     log_success "配置已生效并持久化至: $SYSCTL_CONF"
     log_info "  当前拥塞控制算法: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
@@ -1354,9 +1430,6 @@ EOF
     # 算法部分的成败已在上面 report 过，这里清空计数，避免调用方
     # （如 AI 预设）的最终报告把同一批失败重复统计一遍。
     sysctl_reset_counters
-    if (( report_rc != 0 )) && ! is_container_vps; then
-        return 1
-    fi
     return 0
 }
 
@@ -1374,6 +1447,7 @@ reset_tune_guard_flags() {
 #  方案 4: 静态预设优化 (AI 网关 / 跨洋大带宽 / TCP+UDP 复合)
 # ==============================================================================
 apply_ai_gateway_tuning() {
+    if [[ -z "$NET_TX" ]]; then network_transaction apply_ai_gateway_tuning; return; fi
     log_info "正在计算系统物理内存边界并应用 AI 网关 & 跨洋全栈优化预设..."
     get_safe_memory_limits
 
@@ -1389,12 +1463,12 @@ apply_ai_gateway_tuning() {
     sysctl_apply_verify net.core.rmem_max "$TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.core.wmem_max "$TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
-    apply_safe_somaxconn
-    apply_safe_syn_backlog
+    apply_safe_somaxconn || return 1
+    apply_safe_syn_backlog || return 1
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 87380 $TARGET_SOCKET_BYTES"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 65536 $TARGET_SOCKET_BYTES"
-    apply_safe_tcp_mem
-    apply_safe_conntrack
+    apply_safe_tcp_mem || return 1
+    apply_safe_conntrack || return 1
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
@@ -1402,6 +1476,7 @@ apply_ai_gateway_tuning() {
     sysctl_apply_verify net.ipv4.tcp_notsent_lowat "16384"
 
     # 2. 持久化写入（只替换 tune 段）
+    (( SYSCTL_FAILURES == 0 )) || { sysctl_report; return 1; }
     replace_sysctl_section "tune" <<EOF || return 1
 # bbr-v3-pro: AI Gateway & High-Throughput Cross-Pacific Tuning
 # UDP / QUIC Buffer (Optimized for Hysteria 2 & Caddy HTTP/3)
@@ -1420,9 +1495,7 @@ net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 16384
 EOF
 
-    $SUDO sysctl --system >/dev/null 2>&1
-    local report_rc=0
-    sysctl_report || report_rc=$?
+    sysctl_report || return 1
 
     log_success "AI 网关与跨洋全栈优化预设已写入：$SYSCTL_CONF（tune 段）"
     echo -e "  ${BOLD}核心调优摘要：${PLAIN}"
@@ -1436,9 +1509,6 @@ EOF
     echo -e "  - 网卡接收队列    : ${GREEN}${TARGET_BACKLOG}${PLAIN} (按物理内存 ${MEM_TOTAL_MB}MB 分档，防 Hy2 端口跳跃瞬时丢包)"
     echo -e "  - 空闲慢启动降速  : ${GREEN}已禁用 (tcp_slow_start_after_idle=0，大模型提示响应零延迟)${PLAIN}"
     echo -e "  - MTU 黑洞探测    : ${GREEN}已启用 (防跨洋大 Token 长上下文丢包)${PLAIN}"
-    if (( report_rc != 0 )) && ! is_container_vps; then
-        return 1
-    fi
     return 0
 }
 
@@ -1446,6 +1516,7 @@ EOF
 #  方案 5: BBR v3 智能带宽动态优化 (基于 BDP 带宽时延积计算模型)
 # ==============================================================================
 apply_smart_bandwidth_tuning() {
+    if [[ -z "$NET_TX" ]]; then network_transaction apply_smart_bandwidth_tuning; return; fi
     echo -e "\n${BOLD}================= BBR v3 智能带宽优化 (BDP 计算引擎) =================${PLAIN}"
     echo -e "根据您的【实际线路带宽】与【真实网络延迟(RTT)】，科学计算最佳吞吐缓冲区大小。"
     echo -e "------------------------------------------------------------------------"
@@ -1466,13 +1537,13 @@ apply_smart_bandwidth_tuning() {
         fi
     fi
     user_bw=$(echo "$user_bw" | tr -d '[:space:]')
-    if [[ -n "$user_bw" ]] && { ! [[ "$user_bw" =~ ^[0-9]+$ ]] || (( user_bw <= 0 )); }; then
+    if [[ -n "$user_bw" ]] && ! user_bw=$(decimal_value "$user_bw" 1 1000000 cap); then
         log_warn "无效的带宽参数 [${user_bw}]，已回退为默认值 100 Mbps。"
         user_bw=100
     fi
     [[ -z "$user_bw" ]] && user_bw=100
 
-    if [[ -n "$rtt_ms" ]] && { ! [[ "$rtt_ms" =~ ^[0-9]+$ ]] || (( rtt_ms <= 0 )); }; then
+    if [[ -n "$rtt_ms" ]] && ! rtt_ms=$(decimal_value "$rtt_ms" 1 60000 cap); then
         log_warn "无效的延迟参数 [${rtt_ms}]，将使用默认延迟 180 ms。"
         rtt_ms=""
     fi
@@ -1492,9 +1563,10 @@ apply_smart_bandwidth_tuning() {
                 3)
                     read -r -p "请输入真实往返延迟 RTT (毫秒，例如 180): " user_rtt
                     user_rtt=$(echo "$user_rtt" | tr -d '[:space:]')
-                    if [[ -n "$user_rtt" && "$user_rtt" =~ ^[0-9]+$ && "$user_rtt" -gt 0 ]]; then
-                        rtt_ms=$user_rtt
-                    elif [[ -n "$user_rtt" ]]; then
+                    if rtt_ms=$(decimal_value "$user_rtt" 1 60000 cap); then
+                        :
+                    else
+                        rtt_ms=180
                         log_warn "无效的自定义 RTT [${user_rtt}]，已回退默认值 180 ms。"
                     fi
                     ;;
@@ -1513,7 +1585,8 @@ apply_smart_bandwidth_tuning() {
     # 设定下限保底 4MB，默认单连接封顶 BBR_MAX_SOCKET_MB (默认 128MB)，且不能击穿小内存 15% 钳位线
     local min_floor=$(( 4 * 1024 * 1024 ))
     local max_socket_mb="${BBR_MAX_SOCKET_MB:-128}"
-    if ! [[ "$max_socket_mb" =~ ^[0-9]+$ ]] || (( max_socket_mb < 4 )); then
+    if ! max_socket_mb=$(decimal_value "$max_socket_mb" 4 2047); then
+        log_warn "套接字上限无效，回退到 128 MiB。"
         max_socket_mb=128
     fi
     local max_cap_bytes=$(( max_socket_mb * 1024 * 1024 ))
@@ -1534,18 +1607,19 @@ apply_smart_bandwidth_tuning() {
     sysctl_apply_verify net.core.rmem_max "$calculated_buffer"
     sysctl_apply_verify net.core.wmem_max "$calculated_buffer"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
-    apply_safe_somaxconn
-    apply_safe_syn_backlog
+    apply_safe_somaxconn || return 1
+    apply_safe_syn_backlog || return 1
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 87380 $calculated_buffer"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 65536 $calculated_buffer"
-    apply_safe_tcp_mem
-    apply_safe_conntrack
+    apply_safe_tcp_mem || return 1
+    apply_safe_conntrack || return 1
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
     sysctl_apply_verify net.ipv4.tcp_mtu_probing "1"
     sysctl_apply_verify net.ipv4.tcp_notsent_lowat "16384"
 
+    (( SYSCTL_FAILURES == 0 )) || { sysctl_report; return 1; }
     replace_sysctl_section "tune" <<EOF || return 1
 # bbr-v3-pro: Smart BDP Dynamic Tuning (BW: ${user_bw}Mbps, RTT: ${rtt_ms}ms)
 net.core.rmem_max = $calculated_buffer
@@ -1561,9 +1635,7 @@ net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 16384
 EOF
 
-    $SUDO sysctl --system >/dev/null 2>&1
-    local report_rc=0
-    sysctl_report || report_rc=$?
+    sysctl_report || return 1
 
     log_success "BBR v3 智能带宽动态调优已完成并持久化生效！"
     echo -e "  - 输入基准      : ${GREEN}${user_bw} Mbps / RTT ${rtt_ms} ms${PLAIN}"
@@ -1571,10 +1643,7 @@ EOF
     if (( ${SKIP_TCP_MEM:-0} )); then
         echo -e "  - 物理安全线    : 物理内存 < 256MB，tcp_mem 保持内核默认"
     else
-        echo -e "  - 物理安全线    : 全局 TCP 限制在物理内存 40% 水位内，绝无 OOM 隐患"
-    fi
-    if (( report_rc != 0 )) && ! is_container_vps; then
-        return 1
+        echo -e "  - 物理安全线    : 全局 TCP 限制在物理内存 40% 水位内，仍需关注其他内存占用"
     fi
     return 0
 }
@@ -1583,6 +1652,7 @@ EOF
 #  方案 6: 亚太短链路低延迟调优 (适用于香港 / 日本 / 新加坡等直连)
 # ==============================================================================
 apply_apac_tuning() {
+    if [[ -z "$NET_TX" ]]; then network_transaction apply_apac_tuning; return; fi
     log_info "正在应用亚太短链路低延迟调优 (RTT < 80ms)..."
     get_safe_memory_limits
 
@@ -1603,12 +1673,12 @@ apply_apac_tuning() {
     sysctl_apply_verify net.core.rmem_max "$apac_buffer"
     sysctl_apply_verify net.core.wmem_max "$apac_buffer"
     sysctl_apply_verify net.core.netdev_max_backlog "$TARGET_BACKLOG"
-    apply_safe_somaxconn
-    apply_safe_syn_backlog
+    apply_safe_somaxconn || return 1
+    apply_safe_syn_backlog || return 1
     sysctl_apply_verify net.ipv4.tcp_rmem "4096 131072 $apac_buffer"
     sysctl_apply_verify net.ipv4.tcp_wmem "4096 16384 $apac_buffer"
-    apply_safe_tcp_mem
-    apply_safe_conntrack
+    apply_safe_tcp_mem || return 1
+    apply_safe_conntrack || return 1
     sysctl_apply_verify net.ipv4.tcp_slow_start_after_idle "0"
     sysctl_apply_verify net.ipv4.tcp_limit_output_bytes "$output_bytes"
     sysctl_apply_verify net.ipv4.tcp_window_scaling "1"
@@ -1616,6 +1686,7 @@ apply_apac_tuning() {
     sysctl_apply_verify net.ipv4.tcp_notsent_lowat "16384"
 
     # 2. 持久化写入（只替换 tune 段）
+    (( SYSCTL_FAILURES == 0 )) || { sysctl_report; return 1; }
     replace_sysctl_section "tune" <<EOF || return 1
 # bbr-v3-pro: APAC Low-Latency Tuning
 net.core.rmem_max = $apac_buffer
@@ -1631,13 +1702,8 @@ net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 16384
 EOF
 
-    $SUDO sysctl --system >/dev/null 2>&1
-    local report_rc=0
-    sysctl_report || report_rc=$?
+    sysctl_report || return 1
     log_success "亚太机器低延迟优化已生效。"
-    if (( report_rc != 0 )) && ! is_container_vps; then
-        return 1
-    fi
     return 0
 }
 
@@ -1645,25 +1711,38 @@ EOF
 #  清空网络优化配置 (一键回滚出厂默认)
 # ==============================================================================
 clear_network_tuning() {
-    log_info "正在清空所有自定义网络优化持久化配置..."
-    $SUDO rm -f "$SYSCTL_CONF" "${OLD_SYSCTL_CONF:-}" "$MODULES_CONF" "${CONNTRACK_MODULES_CONF:-}"
+    if [[ -z "$NET_TX" ]]; then network_transaction clear_network_tuning; return; fi
+    log_info "正在撤销由 bbr-v3-pro 管理的持久化配置..."
+    local cleaned
+    if [[ -f "$SYSCTL_CONF" ]] && grep -Eq '^# >>> (qdisc|tune)$' "$SYSCTL_CONF"; then
+        cleaned=$(awk '/^# >>> /{skip=1} !skip{print} /^# <<< /{skip=0}' "$SYSCTL_CONF") || return 1
+        if [[ -n "$cleaned" ]]; then net_write "$SYSCTL_CONF" <<< "$cleaned" || return 1
+        else net_remove "$SYSCTL_CONF" || return 1; fi
+    fi
+    if [[ -f "$MODULES_CONF" && "$(cat "$MODULES_CONF")" =~ ^sch_(fq|cake|fq_codel|fq_pie)$ ]]; then
+        net_remove "$MODULES_CONF" || return 1
+    fi
+    if [[ -f "$CONNTRACK_MODULES_CONF" && "$(cat "$CONNTRACK_MODULES_CONF")" == nf_conntrack ]]; then
+        net_remove "$CONNTRACK_MODULES_CONF" || return 1
+    fi
 
     # 还原曾被 bbr-v3-pro 自动注释归档的旧条目（解析软链接目标，绝不破坏软链接）
     local f
     while IFS= read -r f; do
         [[ -f "$f" && ! -L "$f" && -w "$f" ]] || continue
         if grep -q '\[bbr-v3-pro override\]' "$f" 2>/dev/null; then
-            $SUDO sed -i -E 's|^# \[bbr-v3-pro override\] [[:space:]]*||' "$f" 2>/dev/null || true
+            cleaned=$(sed -E 's|^# \[bbr-v3-pro override\] ||' "$f") || return 1
+            net_write "$f" <<< "$cleaned" || return 1
             log_info "已恢复 $f 中被暂存的旧配置参数。"
         fi
     done < <(collect_unique_other_sysctl_files)
 
-    $SUDO sysctl --system >/dev/null 2>&1 || true
+    # 不全量重载其他组件的配置。运行态由用户核对后在维护窗口重启。
 
     # 删配置只能清掉"开机重新加载"的来源，当前内核里已写入的运行态值不会
     # 自动回退。这里把仍在生效的键列出来，避免用户以为已经还原干净。
     local key cur
-    echo -e "${BOLD}以下运行态参数仍然生效（重启后才会恢复内核默认）：${PLAIN}"
+    echo -e "${BOLD}以下运行态参数仍然生效（重启后由系统配置决定）：${PLAIN}"
     for key in net.core.default_qdisc net.ipv4.tcp_congestion_control \
                net.core.rmem_max net.core.wmem_max net.core.netdev_max_backlog \
                net.core.somaxconn net.ipv4.tcp_max_syn_backlog \
@@ -1681,12 +1760,7 @@ clear_network_tuning() {
         [[ -n "$cur" ]] && printf '    %-38s = %s\n' "$key" "$cur"
     done
 
-    if [[ ! -f "$SYSCTL_CONF" && ! -f "$MODULES_CONF" && ! -f "${CONNTRACK_MODULES_CONF:-}" ]]; then
-        log_success "已彻底清空持久化配置并重载系统默认参数。"
-    else
-        log_error "部分配置文件未能删除，请手工检查 $SYSCTL_CONF / $MODULES_CONF / ${CONNTRACK_MODULES_CONF:-}"
-        return 1
-    fi
+    log_success "已移除本工具的持久化调优段。"
     log_warn "以上运行态参数将保持到重启；重启后系统按发行版默认值运行。"
     return 0
 }
@@ -1694,6 +1768,21 @@ clear_network_tuning() {
 # ==============================================================================
 #  端口冲突检测工具 (支持核心端口 + 交互式自定义端口查验)
 # ==============================================================================
+# 转进 Bash 算术前先按十进制字符串长度及字典序限幅。
+decimal_value() {
+    local LC_ALL=C digits=$1 min=$2 max=$3 policy=${4:-reject}
+    [[ "$digits" =~ ^[0-9]+$ ]] || return 1
+    digits=${digits#"${digits%%[!0]*}"}
+    digits=${digits:-0}
+    if (( ${#digits} > ${#max} )) || { (( ${#digits} == ${#max} )) && [[ "$digits" > "$max" ]]; }; then
+        [[ "$policy" == cap ]] || return 1
+        log_warn "输入超过上限，按 $max 计算。" >&2
+        digits=$max
+    fi
+    (( 10#$digits >= min )) || return 1
+    printf '%d\n' "$((10#$digits))"
+}
+
 check_port_conflicts() {
     echo -e "\n${BOLD}================= 系统关键端口占用探测 =================${PLAIN}"
     local default_ports=("80:tcp" "443:tcp" "443:udp" "8443:tcp" "8443:udp")
@@ -1730,7 +1819,7 @@ check_port_conflicts() {
     if [[ -t 0 && "${ASSUME_YES:-0}" != "1" ]]; then
         read -r -p "是否需要自定义查询特定端口？(输入端口号，回车跳过): " custom_p
         custom_p=$(echo "$custom_p" | tr -d '[:space:]')
-        if [[ "$custom_p" =~ ^[0-9]+$ ]] && (( custom_p >= 1 && custom_p <= 65535 )); then
+        if custom_p=$(decimal_value "$custom_p" 1 65535); then
             echo -e "\n${BOLD}正在查询自定义端口 $custom_p...${PLAIN}"
             local tcp_raw udp_raw
             tcp_raw=$(ss -tlpn "sport = :$custom_p" 2>/dev/null | grep -E ":$custom_p\b" || true)
@@ -1905,7 +1994,13 @@ get_sshd_listen_ports() {
         done < <(ss -tlpn 2>/dev/null | awk '/"sshd"/ {print $4}' | awk -F: '{print $NF}' | sort -u)
     fi
 
-    for cfg in "$SSHD_CONFIG_PATH" /etc/ssh/sshd_config.d/*.conf; do
+    if command -v systemctl >/dev/null 2>&1; then
+        while read -r p; do
+            [[ "$p" =~ ^[0-9]+$ ]] && ports+=("$p")
+        done < <(systemctl show -p Listen --value ssh.socket 2>/dev/null |
+            awk '{for(i=1;i<=NF;i++){sub(/^.*:/,"",$i); if($i~/^[0-9]+$/)print $i}}')
+    fi
+    for cfg in "$SSHD_CONFIG_PATH" "$SSHD_CONFIG_D_DIR"/*.conf; do
         [[ -r "$cfg" ]] || continue
         while IFS= read -r p; do
             [[ "$p" =~ ^[0-9]+$ ]] && ports+=("$p")
@@ -1920,96 +2015,200 @@ get_sshd_listen_ports() {
 }
 
 has_active_ipv6_ssh_session() {
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        local ssh_client_ip="${SSH_CONNECTION%% *}"
-        # 排除 IPv4-mapped IPv6（::ffff:x.x.x.x，Ubuntu 24.04 ssh.socket 双栈常见）
-        if [[ "$ssh_client_ip" == *:* && "${ssh_client_ip,,}" != ::ffff:* ]]; then
+    local client="${SSH_CONNECTION:-${SSH_CLIENT:-}}" sessions ports
+    client=${client%% *}
+    if [[ "$client" == *:* && "${client,,}" != ::ffff:* ]]; then return 0; fi
+    sessions=$(ss -tnpH state established 2>/dev/null) ||
+        sessions=$(ss -tnH state established 2>/dev/null) || return 2
+    ports=$(get_sshd_listen_ports) || return 2
+    local line local_addr peer port
+    while read -r line; do
+        [[ -n "$line" ]] || continue
+        read -r _ _ local_addr peer _ <<< "$line"
+        [[ "$local_addr" == *:* && "$peer" == *:* ]] || return 2
+        [[ "$peer" == *:*:* && "${peer,,}" != *::ffff:* ]] || continue
+        port="${local_addr##*:}"
+        if [[ "$line" == *'"sshd"'* || "$line" == *'"sshd-session"'* ]] ||
+            grep -Fxq "$port" <<< "$ports"; then
             return 0
         fi
-    fi
-    if command -v ss >/dev/null 2>&1; then
-        local port
-        while IFS= read -r port; do
-            [[ "$port" =~ ^[0-9]+$ ]] || continue
-            # 仅匹配真实 IPv6 会话，过滤 IPv4-mapped IPv6 地址 [::ffff:...]
-            if ss -tnH state established "( sport = :${port} )" 2>/dev/null \
-                | awk '{print $3, $4}' \
-                | grep -E '\[' \
-                | grep -viE '\[::ffff:' >/dev/null 2>&1; then
-                return 0
-            fi
-        done < <(get_sshd_listen_ports)
-    fi
+        # 没有进程信息且端口不明，不能证明是非 SSH 连接。
+        [[ "$line" == *'users:('* ]] || return 2
+    done <<< "$sessions"
     return 1
 }
 
-disable_ipv6() {
-    if has_active_ipv6_ssh_session; then
-        log_error "检测到当前存在活跃的 IPv6 SSH 会话，禁用 IPv6 将导致当前远程连接立即中断失联，已拒绝执行。"
-        return 1
-    fi
+# 从 stdin 写入，在同一文件系统上原子替换。
+atomic_write() (
+    local file=$1 tmp
+    safe_file_path "$file" || { log_error "路径不安全：$file" >&2; return 1; }
+    tmp=$(mktemp "$file.tmp.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    if [[ -f "$file" ]]; then cp -p -- "$file" "$tmp" || return 1; fi
+    cat >"$tmp" && mv -fT -- "$tmp" "$file"
+)
 
-    if [[ -f /etc/hy2-port-hop.conf ]]; then
-        log_warn "检测到 Hy2 端口转发配置。禁用 IPv6 会影响 IPv6 客户端，请用 bbr hy2 --check 核对监听和转发。"
-    fi
-
-    local all_val def_val
-    all_val="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)"
-    def_val="$(sysctl -n net.ipv6.conf.default.disable_ipv6 2>/dev/null || echo 0)"
-
-    $SUDO mkdir -p "$(dirname "$IPV6_BACKUP_STATE")" 2>/dev/null || true
-    if [[ ! -f "$IPV6_BACKUP_STATE" ]]; then
-        cat <<EOF | $SUDO tee "$IPV6_BACKUP_STATE" >/dev/null
-net.ipv6.conf.all.disable_ipv6=$all_val
-net.ipv6.conf.default.disable_ipv6=$def_val
-EOF
-    fi
-
-    # 仅禁用对外接口（all/default），保留回环接口 lo 的 IPv6，避免破坏绑定 [::1] 的本地服务
-    cat <<'EOF' | $SUDO tee "$IPV6_SYSCTL_CONF" >/dev/null
-# Managed by bbr-v3-pro: disable IPv6 (preserve loopback lo)
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-EOF
-
-    sysctl_reset_counters
-    sysctl_apply_verify net.ipv6.conf.all.disable_ipv6 1
-    sysctl_apply_verify net.ipv6.conf.default.disable_ipv6 1
-    if ! sysctl_report; then
-        return 1
-    fi
-    log_success "IPv6 已安全禁用并持久化至: $IPV6_SYSCTL_CONF（已保留 lo 回环口；原状态已备份至 $IPV6_BACKUP_STATE）"
-    return 0
+ipv6_snapshot() {
+    local path dev val key found=0
+    echo '# bbr-v3-pro IPv6 snapshot v2'
+    for path in "$IPV6_CONF_DIR"/*/disable_ipv6; do
+        [[ -f "$path" ]] || return 1
+        dev=${path%/*}; dev=${dev##*/}
+        [[ "$dev" != all ]] || continue
+        [[ "$dev" =~ ^[a-zA-Z0-9_.:-]+$ ]] || return 1
+        key="net/ipv6/conf/$dev/disable_ipv6"
+        val=$(sysctl -n "$key") && [[ "$val" =~ ^[01]$ ]] || return 1
+        printf '%s=%s\n' "$key" "$val"
+        [[ "$dev" != default ]] || found=1
+    done
+    (( found ))
 }
 
-restore_ipv6() {
-    local all_val=0 def_val=0 lo_val="" has_lo_backup=0
-    if [[ -r "$IPV6_BACKUP_STATE" ]]; then
-        all_val="$(awk -F= '/^net\.ipv6\.conf\.all\.disable_ipv6=/ {print $2; exit}' "$IPV6_BACKUP_STATE" 2>/dev/null || echo 0)"
-        def_val="$(awk -F= '/^net\.ipv6\.conf\.default\.disable_ipv6=/ {print $2; exit}' "$IPV6_BACKUP_STATE" 2>/dev/null || echo 0)"
-        lo_val="$(awk -F= '/^net\.ipv6\.conf\.lo\.disable_ipv6=/ {print $2; exit}' "$IPV6_BACKUP_STATE" 2>/dev/null || true)"
-        [[ "$lo_val" =~ ^[01]$ ]] && has_lo_backup=1
-    fi
-    [[ "$all_val" =~ ^[01]$ ]] || all_val=0
-    [[ "$def_val" =~ ^[01]$ ]] || def_val=0
+ipv6_snapshot_valid() {
+    awk -F= '
+        NR==1 {if ($0!="# bbr-v3-pro IPv6 snapshot v2") exit 1; next}
+        NF!=2 || $1!~/^net\/ipv6\/conf\/[a-zA-Z0-9_.:-]+\/disable_ipv6$/ ||
+        $1~/\/(all|\.|\.\.)\// || $2!~/^[01]$/ || seen[$1]++ {exit 1}
+        END {if (!seen["net/ipv6/conf/default/disable_ipv6"] || !seen["net/ipv6/conf/lo/disable_ipv6"]) exit 1}'
+}
 
-    $SUDO rm -f "$IPV6_SYSCTL_CONF" "$IPV6_BACKUP_STATE" 2>/dev/null || true
-    sysctl_reset_counters
-    sysctl_apply_verify net.ipv6.conf.all.disable_ipv6 "$all_val"
-    sysctl_apply_verify net.ipv6.conf.default.disable_ipv6 "$def_val"
-    if (( has_lo_backup )); then
-        sysctl_apply_verify net.ipv6.conf.lo.disable_ipv6 "$lo_val"
+ipv6_rules() {
+    awk -F= 'BEGIN{print "# Managed by bbr-v3-pro: disable IPv6"} /^net\// && !/\/lo\// {print $1 "=1"}'
+}
+
+# 只回放白名单键，斜线分隔符保留 VLAN 名中的点。
+ipv6_apply() {
+    local data=$1 mode=$2 key val dev fail=0 got
+    while IFS='=' read -r key val; do
+        [[ "$key" == '# '* || -z "$key" ]] && continue
+        [[ "$key" =~ ^net/ipv6/conf/([a-zA-Z0-9_.:-]+)/disable_ipv6$ && "$val" =~ ^[01]$ ]] || return 1
+        dev=${key%/*}; dev=${dev##*/}
+        [[ "$dev" != all && "$dev" != . && "$dev" != .. ]] || return 1
+        if [[ ! -f "$IPV6_CONF_DIR/$dev/disable_ipv6" ]]; then
+            log_error "接口 $dev 不存在，保留快照。"; fail=1; continue
+        fi
+        got=$(sysctl -n "$key") || { fail=1; continue; }
+        if [[ "$dev" == lo ]]; then
+            [[ "$got" == "$val" ]] || { log_error "lo 状态已变化，请核对。"; fail=1; }
+            continue
+        fi
+        [[ "$mode" != disable ]] || val=1
+        if [[ "$got" != "$val" ]]; then sysctl_apply_verify "$key" "$val" || fail=1; fi
+    done <<< "$data"
+    return "$fail"
+}
+
+# systemd-networkd 可能在 systemd-sysctl 之后重新启用链路本地 IPv6。
+# 只为固定的系统配置生成服务，绝不把调用者传入的文件路径写进 unit。
+ipv6_boot_rule() {
+    local mode=$1 unit=bbr-v3-pro-ipv6.service path body
+    path="/etc/systemd/system/$unit"
+    [[ "$IPV6_SYSCTL_CONF" == /etc/sysctl.d/99-bbr-v3-pro-ipv6.conf &&
+       "$IPV6_BACKUP_STATE" == /var/lib/bbr-v3-pro/ipv6-before-disable && -d /run/systemd/system ]] || return 0
+    safe_file_path "$path" || return 1
+    body=$(cat <<'UNIT'
+# Managed by bbr-v3-pro
+[Unit]
+Description=Reapply per-interface IPv6 settings after network setup
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/sysctl.d/99-bbr-v3-pro-ipv6.conf
+ConditionPathExists=/var/lib/bbr-v3-pro/ipv6-before-disable
+
+[Service]
+Type=oneshot
+ExecCondition=/bin/sh -c 'peers=$$(/usr/bin/ss -6tnH state established) || exit 1; test -z "$$peers"'
+ExecStart=/usr/sbin/sysctl -p /etc/sysctl.d/99-bbr-v3-pro-ipv6.conf
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    )
+    if [[ -e "$path" && "$(cat "$path")" != "$body" ]]; then
+        log_error "$path 包含外部修改，未覆盖。"; return 1
     fi
-    $SUDO sysctl --system >/dev/null 2>&1 || true
-    if ! sysctl_report; then
+    if [[ "$mode" == remove ]]; then
+        [[ -f "$path" ]] || return 0
+        systemctl disable --now "$unit" && rm -- "$path" && systemctl daemon-reload
+    else
+        systemctl is-active --quiet systemd-networkd || return 0
+        if [[ ! -e "$path" ]]; then
+            atomic_write "$path" <<< "$body" && chmod 644 "$path" || return 1
+        fi
+        systemctl daemon-reload && systemctl enable "$unit"
+    fi
+}
+
+disable_ipv6() (
+    local rc=0 before rules previous=""
+    has_active_ipv6_ssh_session || rc=$?
+    case "$rc" in
+        0) log_error "检测到 IPv6 SSH 会话，拒绝禁用。"; return 1 ;;
+        1) ;;
+        *) log_error "无法可靠判断 SSH 会话，拒绝禁用。"; return 1 ;;
+    esac
+    [[ ! -f /etc/hy2-port-hop.conf ]] || log_warn "禁用 IPv6 会影响 Hy2 客户端。"
+    safe_file_path "$IPV6_BACKUP_STATE" && safe_file_path "$IPV6_SYSCTL_CONF" || return 1
+    if [[ -e "$IPV6_SYSCTL_CONF" ]]; then
+        previous=$(cat "$IPV6_SYSCTL_CONF") || return 1
+        [[ "$previous" == '# Managed by bbr-v3-pro: disable IPv6'* ]] || return 1
+    fi
+    before=$(ipv6_snapshot) || { log_error "读取 IPv6 状态失败。"; return 1; }
+    ipv6_snapshot_valid <<< "$before" || return 1
+    rules=$(ipv6_rules <<< "$before") || return 1
+    if [[ -n "$previous" && "$previous" != "$rules" ]]; then
+        log_error "接口或配置发生变化，已保留 $IPV6_SYSCTL_CONF，请先核对快照。"; return 1
+    fi
+    if [[ -e "$IPV6_BACKUP_STATE" ]]; then
+        ipv6_snapshot_valid < "$IPV6_BACKUP_STATE" || {
+            log_error "存在旧版或不完整的快照，请先核对 $IPV6_BACKUP_STATE"; return 1; }
+        diff -q <(cut -d= -f1 "$IPV6_BACKUP_STATE") <(cut -d= -f1 <<< "$before") >/dev/null ||
+            { log_error "接口列表变化，请先恢复或检查原快照。"; return 1; }
+    else
+        [[ ! -e "$IPV6_SYSCTL_CONF" ]] || { log_error "已有 IPv6 配置但缺失快照。"; return 1; }
+        mkdir -p "$(dirname "$IPV6_BACKUP_STATE")" || return 1
+        atomic_write "$IPV6_BACKUP_STATE" <<< "$before" || return 1
+    fi
+    sysctl_reset_counters
+    trap 'if [[ -n "$previous" ]]; then atomic_write "$IPV6_SYSCTL_CONF" <<< "$previous"
+          else ipv6_boot_rule remove; rm -f -- "$IPV6_SYSCTL_CONF"; fi
+          ipv6_apply "$before" restore; exit 130' INT TERM HUP
+    if ! ipv6_apply "$before" disable || ! atomic_write "$IPV6_SYSCTL_CONF" <<< "$rules"; then
+        ipv6_apply "$before" restore || log_error "部分接口无法回滚，请检查 $IPV6_BACKUP_STATE"
         return 1
     fi
-    if (( has_lo_backup )); then
-        log_success "IPv6 状态已恢复（disable_ipv6: all=${all_val}, default=${def_val}, lo=${lo_val}）。"
-    else
-        log_success "IPv6 状态已恢复（disable_ipv6: all=${all_val}, default=${def_val}）。"
+    if ! ipv6_boot_rule install; then
+        if [[ -n "$previous" ]]; then atomic_write "$IPV6_SYSCTL_CONF" <<< "$previous"
+        else ipv6_boot_rule remove || log_warn "请检查 bbr-v3-pro-ipv6.service"; rm -f -- "$IPV6_SYSCTL_CONF"; fi
+        ipv6_apply "$before" restore || log_error "网络恢复不完整，请检查快照。"
+        log_error "无法配置开机加载，请检查 systemd 和 IPv6 备份。"
+        return 1
     fi
-    return 0
+    trap - INT TERM HUP
+    log_success "IPv6 目标接口已禁用，保留 lo。快照：$IPV6_BACKUP_STATE"
+)
+
+restore_ipv6() {
+    local data
+    safe_file_path "$IPV6_BACKUP_STATE" && safe_file_path "$IPV6_SYSCTL_CONF" || return 1
+    [[ -e "$IPV6_BACKUP_STATE" || -e "$IPV6_SYSCTL_CONF" ]] || return 0
+    data=$(cat "$IPV6_BACKUP_STATE") || return 1
+    if ! ipv6_snapshot_valid <<< "$data"; then
+        log_error "旧快照或快照不完整，无法推断各接口原值。请从控制台逐接口恢复，已保留 $IPV6_BACKUP_STATE"
+        return 1
+    fi
+    if [[ -e "$IPV6_SYSCTL_CONF" && "$(cat "$IPV6_SYSCTL_CONF")" != "$(ipv6_rules <<< "$data")" ]]; then
+        log_error "配置与快照不匹配，请核对 $IPV6_SYSCTL_CONF 和 $IPV6_BACKUP_STATE"; return 1
+    fi
+    ipv6_boot_rule remove || return 1
+    if [[ -e "$IPV6_SYSCTL_CONF" ]]; then
+        rm -f -- "$IPV6_SYSCTL_CONF" || return 1
+    fi
+    sysctl_reset_counters
+    ipv6_apply "$data" restore || return 1
+    ip -6 addr show && ip -6 route show || return 1
+    rm -f -- "$IPV6_BACKUP_STATE" || return 1
+    log_success "各接口 IPv6 开关已恢复，请核对地址、路由和服务连通性。"
 }
 
 # ==============================================================================
@@ -2158,8 +2357,8 @@ assert_boot_disk_space() {
     local work_parent="${1:-/tmp}"
     local min_boot_mb="${BBR_MIN_BOOT_MB:-150}"
     local min_work_mb="${BBR_MIN_WORKDIR_MB:-300}"
-    [[ "$min_boot_mb" =~ ^[0-9]+$ ]] || min_boot_mb=150
-    [[ "$min_work_mb" =~ ^[0-9]+$ ]] || min_work_mb=300
+    min_boot_mb=$(decimal_value "$min_boot_mb" 1 2147483647) || min_boot_mb=150
+    min_work_mb=$(decimal_value "$min_work_mb" 1 2147483647) || min_work_mb=300
 
     local boot_avail_kb work_avail_kb
     if [[ -d "$BOOT_DIR" ]]; then
@@ -2306,60 +2505,143 @@ is_pkg_installed() {
     [[ "$status" == "install ok installed" ]]
 }
 
-safe_rollback_kernel_install() {
-    local target_krel="${1:-}"
-    local img_pkg_name="${2:-}"
-    local hdr_pkg_name="${3:-}"
-    local running_krel
-    running_krel="$(uname -r 2>/dev/null || true)"
-
-    if [[ -n "$target_krel" && "$target_krel" == "$running_krel" ]]; then
-        log_error "【安全保护】目标内核 (${target_krel}) 正是当前运行中的内核，回滚已跳过 apt-get purge 以防删空运行内核。"
-        log_warn "请手工核查 dpkg --configure -a 与 /boot/vmlinuz-${target_krel} 状态后再决定是否重启。"
-        restore_bootloader_state
-        return 0
+boot_mounted() {
+    [[ -d "$BOOT_DIR" ]] || return 1
+    if [[ -r "$FSTAB_PATH" ]] && awk '$1!~/^#/ && $2=="/boot" {found=1} END{exit !found}' "$FSTAB_PATH"; then
+        mountpoint -q "$BOOT_DIR" || { log_error "/boot 未挂载。"; return 1; }
     fi
-
-    local fallback_kernels
-    fallback_kernels="$(list_fallback_kernels)"
-    if [[ -z "${fallback_kernels// /}" ]]; then
-        log_error "【安全保护】系统未检测到任何官方备用内核，回滚已跳过 apt-get purge 以防失联变砖。"
-        restore_bootloader_state
-        return 0
-    fi
-
-    if [[ -n "$img_pkg_name" ]]; then
-        $SUDO apt-get purge -y "$img_pkg_name" ${hdr_pkg_name:+"$hdr_pkg_name"} >/dev/null 2>&1 || true
-    fi
-    restore_bootloader_state
-    return 0
 }
 
+boot_pair_ready() {
+    local rel=$1 menu=${2:-$GRUB_CFG_PATH}
+    [[ -s "$BOOT_DIR/vmlinuz-$rel" && -s "$BOOT_DIR/initrd.img-$rel" && -s "$menu" ]] || return 1
+    awk -v rel="$rel" '
+        $1=="menuentry" {linux_ok=0}
+        $1=="linux" || $1=="linuxefi" {
+            sub(/^.*\//,"",$2); linux_ok=($2=="vmlinuz-"rel)
+        }
+        linux_ok && ($1=="initrd" || $1=="initrdefi") {
+            for(i=2;i<=NF;i++){sub(/^.*\//,"",$i); if($i=="initrd.img-"rel) found=1}
+        }
+        END {exit !found}' "$menu"
+}
+
+fallback_release() {
+    local pkg rel
+    boot_mounted || return 1
+    for pkg in $(list_fallback_kernels); do
+        rel=${pkg#linux-image-}; rel=${rel#unsigned-}; rel=${rel%%:*}
+        [[ -z "${2:-}" || "$rel" == "$2" ]] || continue
+        if boot_pair_ready "$rel" "${1:-$GRUB_CFG_PATH}"; then
+            echo "$rel"; return 0
+        fi
+    done
+    return 1
+}
+
+# 校验整个集合后才调用 apt，包含依赖解析产生的附带删除。
+purge_checked() {
+    local running pkg name rel state plan action extra allowed=" " fallback inventory
+    running=$(uname -r) && [[ -n "$running" && $# -gt 0 ]] || return 1
+    fallback=$(fallback_release) || { log_error "未找到包、镜像、initrd 与 GRUB 项均匹配的备用内核。"; return 1; }
+    for pkg; do
+        name=${pkg%%:*}
+        [[ "$name" =~ ^linux-(image|headers)-(unsigned-)?([0-9][A-Za-z0-9.+_-]*)$ ]] || return 1
+        rel=${BASH_REMATCH[3]}
+        [[ "$rel" == *bbrv3* || "$rel" == *joeyblog* ]] || return 1
+        if [[ "$running" == "$rel" ]]; then
+            log_error "拒绝清除运行中的 $running，请先从发行版内核启动。"; return 1
+        fi
+        state=$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg") || return 1
+        [[ "$state" == i* ]] || { log_error "$pkg 已锁定或状态不明，停止清除。"; return 1; }
+        allowed+="$name "
+    done
+    plan=$(LC_ALL=C apt-get -s purge "$@") || return 1
+    while read -r action extra _; do
+        case "$action" in
+            Remv|Purg) [[ "$allowed" == *" ${extra%%:*} "* ]] || {
+                log_error "APT 计划额外清除 $extra，已停止。"; return 1; } ;;
+        esac
+    done <<< "$plan"
+    grep -Eq '^(Remv|Purg) ' <<< "$plan" || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 purge -y "$@" || return 2
+    inventory=$(kernel_package_inventory) || return 2
+    for pkg; do
+        awk -v pkg="${pkg%%:*}" '$1==pkg && substr($3,2,1)!="n" {exit 1}' <<< "$inventory" || return 2
+    done
+    [[ -s "$BOOT_DIR/vmlinuz-$fallback" && -s "$BOOT_DIR/initrd.img-$fallback" ]] || return 2
+}
+
+# 查完整数据库以区分已清除和查询失败。没有 headers 包的云镜像也能正常备份。
+kernel_package_inventory() (
+    set -o pipefail
+    dpkg-query -W -f='${Package} ${Version} ${db:Status-Abbrev}\n' |
+        awk '/^linux-(image|headers)-/ {print; if ($1~/^linux-image-/ && substr($3,2,1)=="i") found=1}
+             END {exit !found}'
+)
+
 backup_bootloader_state() {
-    $SUDO rm -rf "$BOOTLOADER_BACKUP_DIR" 2>/dev/null || true
-    $SUDO mkdir -p "$BOOTLOADER_BACKUP_DIR" 2>/dev/null || return 0
-    if [[ -f "$GRUB_CFG_PATH" ]]; then
-        $SUDO cp -a "$GRUB_CFG_PATH" "$BOOTLOADER_BACKUP_DIR/grub.cfg" 2>/dev/null || true
+    local dir=$BOOTLOADER_BACKUP_DIR stage src dst
+    boot_mounted && safe_file_path "$GRUB_CFG_PATH" && safe_file_path "$GRUB_DEFAULT_PATH" || return 1
+    [[ -s "$GRUB_CFG_PATH" && ! -L "$dir" ]] || { log_error "缺少可核验的 GRUB 配置或备份路径不安全。"; return 1; }
+    mkdir -p "$(dirname "$dir")" || return 1
+    stage=$(mktemp -d "$dir.new.XXXXXXXX") || return 1
+    uname -r > "$stage/running" && [[ -s "$stage/running" ]] || return 1
+    kernel_package_inventory > "$stage/packages" || return 1
+    for src in "$GRUB_CFG_PATH" "$GRUB_DEFAULT_PATH"; do
+        dst=grub.cfg
+        [[ "$src" != "$GRUB_DEFAULT_PATH" ]] || dst=default_grub
+        if [[ -f "$src" ]]; then
+            cp -p "$src" "$stage/$dst" && cmp -s "$src" "$stage/$dst" || return 1
+        else
+            : > "$stage/$dst.absent" || return 1
+        fi
+    done
+    if [[ -e "$dir" ]]; then mv -T "$dir" "$stage.previous" || return 1; fi
+    if ! mv -T "$stage" "$dir"; then
+        if [[ -d "$stage.previous" ]]; then mv -T "$stage.previous" "$dir" || log_error "上次备份保留在 $stage.previous"; fi
+        return 1
     fi
-    if [[ -f /etc/default/grub ]]; then
-        $SUDO cp -a /etc/default/grub "$BOOTLOADER_BACKUP_DIR/default_grub" 2>/dev/null || true
-    fi
-    return 0
+    log_info "引导与软件包快照：$dir"
 }
 
 restore_bootloader_state() {
-    [[ -d "$BOOTLOADER_BACKUP_DIR" ]] || return 0
-    if [[ -f "$BOOTLOADER_BACKUP_DIR/default_grub" ]]; then
-        $SUDO cp -a "$BOOTLOADER_BACKUP_DIR/default_grub" /etc/default/grub 2>/dev/null || true
+    local regenerate=${1:-0} dir=$BOOTLOADER_BACKUP_DIR
+    [[ -s "$dir/grub.cfg" ]] && boot_mounted || return 1
+    if [[ -f "$dir/default_grub" ]]; then
+        atomic_write "$GRUB_DEFAULT_PATH" < "$dir/default_grub" && cmp -s "$dir/default_grub" "$GRUB_DEFAULT_PATH" || return 1
+    elif [[ ! -f "$dir/default_grub.absent" ]]; then return 1
     fi
-    if [[ -f "$BOOTLOADER_BACKUP_DIR/grub.cfg" ]]; then
-        $SUDO cp -a "$BOOTLOADER_BACKUP_DIR/grub.cfg" "$GRUB_CFG_PATH" 2>/dev/null || true
+    if (( regenerate )); then
+        if command -v update-grub >/dev/null && update-grub && fallback_release >/dev/null; then return 0; fi
+        log_warn "生成菜单失败，检查备份是否仍与磁盘匹配。"
     fi
-    if command -v update-grub &>/dev/null; then
-        $SUDO update-grub >/dev/null 2>&1 || true
+    fallback_release "$dir/grub.cfg" >/dev/null || return 1
+    atomic_write "$GRUB_CFG_PATH" < "$dir/grub.cfg" &&
+        cmp -s "$dir/grub.cfg" "$GRUB_CFG_PATH" && fallback_release >/dev/null
+}
+
+safe_rollback_kernel_install() {
+    local target=$1 pkg rc=1
+    local -a added=()
+    shift
+    log_warn "安装失败，运行内核 $(uname -r)，目标 $target。禁止重启，备份位于 $BOOTLOADER_BACKUP_DIR"
+    [[ -s "$BOOTLOADER_BACKUP_DIR/packages" ]] || return 1
+    for pkg; do
+        [[ -n "$pkg" ]] || continue
+        if ! awk -v p="$pkg" '$1==p {found=1} END{exit !found}' "$BOOTLOADER_BACKUP_DIR/packages" &&
+            dpkg-query -W "$pkg" >/dev/null 2>&1; then added+=("$pkg"); fi
+    done
+    if (( ${#added[@]} )); then
+        rc=0; purge_checked "${added[@]}" || rc=$?
     fi
-    log_info "已自动回滚 GRUB 引导配置。"
-    return 0
+    if (( rc == 2 )); then
+        log_error "清除未完整完成，请从控制台核对 dpkg --audit 和 /boot，保留现场。"; return 1
+    fi
+    if ! restore_bootloader_state "$((rc == 0))"; then
+        log_error "引导恢复失败，请在救援控制台检查 $GRUB_CFG_PATH 和备用内核。"; return 1
+    fi
+    log_info "备用引导项已核验，请在重启前核对软件包状态。"
 }
 
 assert_kernel_boot_ready() {
@@ -2375,12 +2657,12 @@ assert_kernel_boot_ready() {
         return 1
     fi
     if [[ -f "$GRUB_CFG_PATH" ]]; then
-        if ! grep -Fq "$krel" "$GRUB_CFG_PATH" 2>/dev/null; then
+        if ! boot_pair_ready "$krel"; then
             log_error "安装后自检失败：${GRUB_CFG_PATH} 中未包含新内核 ${krel} 的引导项。"
             return 1
         fi
     else
-        log_warn "未检测到 ${GRUB_CFG_PATH}（可能使用 systemd-boot 或自定义引导），跳过 GRUB 菜单项断言，请重启前手工确认引导配置。"
+        log_error "缺少 $GRUB_CFG_PATH，无法核对引导。"; return 1
     fi
 
     # Hyper-V / Azure 虚拟机额外检查：若 storvsc/netvsc 编译为模块 (=m)，必须已打入 initrd.img
@@ -2547,6 +2829,7 @@ install_bbrv3_kernel() {
     assert_not_container_environment || return 1
     assert_supported_kernel_install_system || return 1
     assert_secure_boot_disabled || return 1
+    command -v update-grub >/dev/null && boot_mounted || { log_error "无法确认 GRUB 和 /boot，停止安装。"; return 1; }
     assert_boot_disk_space "/tmp" || return 1
 
     local target_repo="${GITHUB_REPO}"
@@ -2624,7 +2907,7 @@ install_bbrv3_kernel() {
     fi
 
     local workdir
-    workdir="$(mktemp -d /tmp/bbr_kernel_install.XXXXXX)"
+    workdir="$(mktemp -d "${TMPDIR:-/tmp}/bbr_kernel_install.XXXXXX")" || return 1
 
     fetch_kernel_assets "$asset_urls" "$workdir" || { rm -rf "$workdir"; return 1; }
 
@@ -2668,7 +2951,10 @@ install_bbrv3_kernel() {
     fi
 
     log_info "正在备份当前 GRUB 引导状态并安全安装新内核 (保留旧内核作为救援保底)..."
-    backup_bootloader_state
+    if ! backup_bootloader_state; then
+        log_error "无法完整备份引导状态，未开始安装。"
+        rm -rf -- "$workdir"; return 1
+    fi
 
     local before_sig after_sig
     kernel_sig() {
@@ -2682,7 +2968,7 @@ install_bbrv3_kernel() {
         after_sig="$(kernel_sig)"
         install_ok=1
         log_success "内核包安装完成。"
-    elif $SUDO apt-get install -f -y; then
+    elif $SUDO apt-get -o DPkg::Lock::Timeout=60 --no-remove install -f -y; then
         # 复核目标包确实保持安装状态：apt-get -f 对不可满足的依赖可能直接卸载刚装的包并返回 0
         if is_pkg_installed "$img_pkg_name" && { [[ -z "$hdr_pkg_name" ]] || is_pkg_installed "$hdr_pkg_name"; }; then
             after_sig="$(kernel_sig)"
@@ -2715,7 +3001,9 @@ install_bbrv3_kernel() {
             return 1
         fi
     else
-        log_warn "未检测到 update-grub（可能使用 systemd-boot 或其他引导），请重启前手动确认默认引导项。"
+        log_error "无法生成 GRUB 菜单。"
+        safe_rollback_kernel_install "$target_krel" "$img_pkg_name" "$hdr_pkg_name"
+        rm -rf -- "$workdir"; return 1
     fi
 
     if ! assert_kernel_boot_ready "$target_krel"; then
@@ -2766,19 +3054,14 @@ uninstall_bbrv3_kernel() {
         return 0
     fi
 
-    # 安全断言：检查系统内是否保留官方/通用兜底内核（兼容 ii 正常安装与 hi 锁定 hold 状态）
-    local fallback_kernels
-    fallback_kernels="$(list_fallback_kernels)"
-
-    if [[ -z "${fallback_kernels// /}" ]]; then
-        log_error "【高危拦截】系统未检测到任何官方备用内核！"
-        log_warn "若此时卸载 BBRv3 内核，系统重启后将因无可用内核直接失联变砖！"
-        log_info "请先执行: $SUDO apt-get install -y linux-image-cloud-amd64 (或 linux-image-generic) 安装官方内核后再卸载。"
+    local running
+    if ! running=$(uname -r) || [[ -z "$running" ]] || ! fallback_release "$GRUB_CFG_PATH" "$running" >/dev/null; then
+        log_error "请先从发行版内核启动，并确认对应包、镜像、initrd 和 GRUB 项可用。"
         return 1
     fi
 
     echo -e "即将卸载以下 BBRv3 内核包: ${YELLOW}$packages_to_remove${PLAIN}"
-    echo -e "系统将安全回滚至备用官方内核: ${GREEN}$fallback_kernels${PLAIN}"
+    echo -e "已核验当前备用内核: ${GREEN}$running${PLAIN}"
     if [[ "${ASSUME_YES:-0}" != "1" ]]; then
         if [[ ! -t 0 ]]; then
             log_error "非交互模式下卸载内核需显式传入 --yes 确认。"
@@ -2792,10 +3075,11 @@ uninstall_bbrv3_kernel() {
     fi
 
     log_info "正在安全卸载 BBRv3 内核包..."
-    if $SUDO apt-get purge -y "${pkgs_arr[@]}"; then
+    if purge_checked "${pkgs_arr[@]}"; then
         log_info "正在更新 GRUB 引导记录..."
-        if command -v update-grub &>/dev/null; then
-            $SUDO update-grub
+        if ! update-grub || ! fallback_release "$GRUB_CFG_PATH" "$running" >/dev/null; then
+            log_error "卸载后 GRUB 更新或备用引导项验证失败，禁止重启。请检查 $GRUB_CFG_PATH。"
+            return 1
         fi
         log_success "BBRv3 内核已成功卸载，GRUB 引导已恢复官方内核！"
         if [[ "${NO_REBOOT:-0}" == "1" || "${ASSUME_YES:-0}" == "1" || ! -t 0 ]]; then
@@ -2816,35 +3100,54 @@ uninstall_bbrv3_kernel() {
 }
 
 # ==============================================================================
-#  彻底卸载 bbr-v3-pro (清理快捷命令及所有残留)
+#  卸载 bbr-v3-pro (保留自建内核、引导备份与 Hy2)
 # ==============================================================================
 uninstall_everything() {
     echo -e "\n${BOLD}================= 彻底卸载 bbr-v3-pro =================${PLAIN}"
     echo -e "该操作将："
-    echo -e "  1. 清空所有持久化 sysctl 网络调优参数并重载系统默认值"
+    echo -e "  1. 恢复已备份的 IPv6 开关并撤销托管调优，部分运行值保留至重启"
     echo -e "  2. 移除系统快捷唤醒指令 ($QUICK_COMMAND_PATH)"
-    echo -e "  3. 删除临时下载目录与残留安全配置"
+    echo -e "  3. 清理已验证的工具缓存与模块规则，保留自建内核和引导备份"
     echo "  保留独立 hy2 命令及转发规则。如需移除转发，请先运行 bbr hy2 --uninstall。"
     echo -e "--------------------------------------------------------"
+    local f
+    for f in "$SYSCTL_CONF" "$OLD_SYSCTL_CONF" "$MODULES_CONF" "$CONNTRACK_MODULES_CONF" \
+        "$QUICK_COMMAND_PATH" "$SECURITY_MODPROBE_CONF" "$IPV6_SYSCTL_CONF" "$IPV6_BACKUP_STATE" "$HY2_CACHE_DIR/hy2_hop_tool.sh"; do
+        safe_file_path "$f" || { log_error "不安全的卸载路径 $f"; return 1; }
+        [[ ! -f "$f" ]] || log_info "检查并清理工具管理内容：$f"
+    done
     if [[ "${ASSUME_YES:-0}" != "1" ]]; then
         if [[ ! -t 0 ]]; then
             log_error "非交互模式下彻底卸载需显式传入 --yes 确认。"
             return 1
         fi
-        read -r -p "确认彻底卸载本工具及所有网络配置吗？(y/n): " confirm_all
+        read -r -p "确认卸载本工具并撤销以上设置吗？(y/n): " confirm_all
         if [[ "$confirm_all" != "y" && "$confirm_all" != "Y" ]]; then
             log_info "操作已取消。"
-            return 0
+            return 2
         fi
     fi
-
-    clear_network_tuning || true
-    # 仅在本工具曾禁用过 IPv6 时才还原，避免误改主机原有的 IPv6 禁用策略
     if [[ -f "$IPV6_SYSCTL_CONF" || -f "$IPV6_BACKUP_STATE" ]]; then
-        restore_ipv6 >/dev/null 2>&1 || true
+        restore_ipv6 || { log_error "IPv6 恢复失败，保留重试入口。"; return 1; }
     fi
-    $SUDO rm -f "$QUICK_COMMAND_PATH" "$SECURITY_MODPROBE_CONF" "$IPV6_SYSCTL_CONF"
-    $SUDO rm -rf /tmp/bbr_kernel_install /tmp/bbr_kernel_install.* /var/lib/bbr-v3-pro
+    clear_network_tuning || return 1
+    if [[ -f "$SECURITY_MODPROBE_CONF" ]] && grep -Fxq '# Managed by bbr-v3-pro' "$SECURITY_MODPROBE_CONF"; then
+        if grep -Evq '^(# Managed by bbr-v3-pro|blacklist (esp[46]|rxrpc|algif_aead)|install (esp[46]|rxrpc|algif_aead) /bin/false)$' "$SECURITY_MODPROBE_CONF"; then
+            log_warn "检测到自定义模块规则，保留 $SECURITY_MODPROBE_CONF"
+        else rm -f -- "$SECURITY_MODPROBE_CONF" || return 1; fi
+    fi
+    if [[ -f "$HY2_CACHE_DIR/hy2_hop_tool.sh" ]] && hy2_verified "$HY2_CACHE_DIR/hy2_hop_tool.sh"; then
+        rm -f -- "$HY2_CACHE_DIR/hy2_hop_tool.sh" || return 1
+        rmdir "$HY2_CACHE_DIR" 2>/dev/null || :
+    fi
+    if [[ -f "$QUICK_COMMAND_PATH" ]]; then
+        if is_self_script_file "$QUICK_COMMAND_PATH" && grep -q '^BBR_SCRIPT_VERSION=' "$QUICK_COMMAND_PATH" &&
+            grep -Fxq 'UPSTREAM_REPO="DongHua3/bbr-v3-pro"' "$QUICK_COMMAND_PATH"; then
+            rm -f -- "$QUICK_COMMAND_PATH" || return 1
+        else
+            log_warn "未确认归属，已保留 $QUICK_COMMAND_PATH"
+        fi
+    fi
     log_success "已卸载 bbr-v3-pro 并清理本工具的调优配置，未删除 Hy2 转发规则。"
     return 0
 }
@@ -2852,6 +3155,8 @@ uninstall_everything() {
 # ==============================================================================
 #  主菜单与交互调度
 # ==============================================================================
+menu_update() { self_update 0 && (( SELF_UPDATED )); }
+
 show_menu() {
     while true; do
         clear
@@ -2876,12 +3181,12 @@ show_menu() {
         echo -e "  ${BOLD}6.${PLAIN} BBR v3 智能带宽动态调优 (按实际带宽与延迟计算 BDP)"
         echo -e "  ${BOLD}7.${PLAIN} 应用亚太短链路低延迟调优 (精准小缓冲区)"
         echo -e "  ${BOLD}8.${PLAIN} 检查系统 TCP / UDP 端口占用 (80 / 443 / 8443 / 自定义)"
-        echo -e "  ${BOLD}9.${PLAIN} 还原系统出厂网络设置 (清空所有 sysctl 调优配置)"
-        echo -e "  ${BOLD}10.${PLAIN} 卸载自建 BBRv3 内核 (安全回滚至官方原厂内核)"
-        echo -e "  ${BOLD}11.${PLAIN} 彻底卸载 bbr-v3-pro (清理快捷命令及所有残留)"
+        echo -e "  ${BOLD}9.${PLAIN} 撤销本工具的持久化调优 (运行值可能保留至重启)"
+        echo -e "  ${BOLD}10.${PLAIN} 卸载自建 BBRv3 内核 (请先从发行版内核启动)"
+        echo -e "  ${BOLD}11.${PLAIN} 卸载 bbr-v3-pro (保留自建内核、引导备份与 Hy2)"
         echo -e "  ${BOLD}12.${PLAIN} 更新 bbr-v3-pro 到最新版"
         echo -e "  ${BOLD}13.${PLAIN} 安全禁用 IPv6 (含 SSH 防失联检测与可逆备份)"
-        echo -e "  ${BOLD}14.${PLAIN} 恢复 IPv6 默认状态"
+        echo -e "  ${BOLD}14.${PLAIN} 按原始快照恢复 IPv6"
         echo -e "  ${BOLD}15.${PLAIN} 应用 CVE 安全缓解 (写入 esp4/esp6/rxrpc 黑名单)"
         echo -e "  ${BOLD}16.${PLAIN} 3x-ui Hysteria2 端口跳跃 (体检 / 双栈转发 / 双向验证)"
         echo -e "  ${BOLD}0.${PLAIN} 退出管理系统"
@@ -2893,26 +3198,25 @@ show_menu() {
 
         case "$opt" in
             1) check_bbr_status ;;
-            2) install_bbrv3_kernel ;;
-            3) apply_bbr_and_qdisc "bbr" "fq" ;;
-            4) apply_bbr_and_qdisc "bbr" "cake" ;;
-            5) apply_ai_gateway_tuning ;;
-            6) apply_smart_bandwidth_tuning ;;
-            7) apply_apac_tuning ;;
+            2) with_write_lock install_bbrv3_kernel ;;
+            3) with_write_lock apply_bbr_and_qdisc "bbr" "fq" ;;
+            4) with_write_lock apply_bbr_and_qdisc "bbr" "cake" ;;
+            5) with_write_lock apply_ai_gateway_tuning ;;
+            6) with_write_lock apply_smart_bandwidth_tuning ;;
+            7) with_write_lock apply_apac_tuning ;;
             8) check_port_conflicts ;;
-            9) clear_network_tuning ;;
-            10) uninstall_bbrv3_kernel ;;
-            11) uninstall_everything && exit 0 ;;
+            9) with_write_lock clear_network_tuning ;;
+            10) with_write_lock uninstall_bbrv3_kernel ;;
+            11) with_write_lock uninstall_everything && exit 0 ;;
             12)
-                SELF_UPDATED=0
-                if self_update 0 && (( SELF_UPDATED )) && [[ -x "$QUICK_COMMAND_PATH" ]]; then
+                if with_write_lock menu_update && [[ -x "$QUICK_COMMAND_PATH" ]]; then
                     log_info "更新完成，正在重新加载新版控制台..."
                     exec "$QUICK_COMMAND_PATH"
                 fi
                 ;;
-            13) disable_ipv6 ;;
-            14) restore_ipv6 ;;
-            15) apply_security_mitigations 1 ;;
+            13) with_write_lock disable_ipv6 ;;
+            14) with_write_lock restore_ipv6 ;;
+            15) with_write_lock apply_security_mitigations 1 ;;
             16) run_hy2 && continue ;;
             0) exit 0 ;;
             *) log_error "输入无效，请输入 [0-16]！" ;;
@@ -3022,9 +3326,16 @@ if [[ -n "$PRIMARY_ACTION" ]]; then
     esac
 fi
 
-check_and_install_deps
+# 菜单仅在初始化与执行写操作时加锁，状态查询不自动安装依赖。
+prepare_menu() {
+    check_and_install_deps && ensure_quick_command
+}
 
-if [[ -n "$PRIMARY_ACTION" ]]; then
+dispatch_action() {
+    case "$PRIMARY_ACTION" in
+        --status|--check-ports) ;;
+        *) check_and_install_deps || return 1 ;;
+    esac
     case "$PRIMARY_ACTION" in
         --status)
             check_bbr_status
@@ -3083,9 +3394,14 @@ if [[ -n "$PRIMARY_ACTION" ]]; then
             exit 0
             ;;
     esac
+}
+
+if [[ -n "$PRIMARY_ACTION" ]]; then
+    case "$PRIMARY_ACTION" in
+        --status|--check-ports) dispatch_action ;;
+        *) with_write_lock dispatch_action ;;
+    esac
+    exit $?
 fi
-
-# 交互模式：进入菜单前注册快捷命令（不再静默写入 modprobe 黑名单，避免重启后意外禁用 IPsec）
-ensure_quick_command
-
+with_write_lock prepare_menu || exit 1
 show_menu

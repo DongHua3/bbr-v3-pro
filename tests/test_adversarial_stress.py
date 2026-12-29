@@ -792,8 +792,17 @@ class TestAbsorbedUpstreamAndOptimizationFeatures:
         BBR_MAX_SOCKET_MB=256
         apply_smart_bandwidth_tuning >/dev/null
         grep -q 'SET:net.core.rmem_max=268435456' "$SET_LOG" || exit 3
+
+        BBR_MAX_SOCKET_MB=128
+        for case in "0800 090 27000000" "080 090 4194304" "999999999999 180 134217728" \
+                    "184467440737095516170 180 134217728"; do
+            read -r CLI_BW CLI_RTT expected <<< "$case"
+            : > "$SET_LOG"
+            apply_smart_bandwidth_tuning >/dev/null
+            grep -qx "SET:net.core.rmem_max=$expected" "$SET_LOG" || exit 4
+        done
         """
-        res = run_bash_cmd(snippet)
+        res = run_bash_cmd(snippet, timeout=90)
         assert res.returncode == 0, f"smart tuning cap test failed (code {res.returncode}): {res.stderr}\n{res.stdout}"
 
     def test_dkms_compiler_mismatch_warning_and_atomic_self_update(self, install_script_path: Path, tmp_path: Path):

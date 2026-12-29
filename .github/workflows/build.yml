@@ -3,6 +3,10 @@ name: 构建带有BBRv3的内核
 'on':
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: "Build candidates only (no releases, cleanup, notifications or baseline changes)"
+        type: boolean
+        default: true
       force_rebuild:
         description: "Force rebuild even if releases already exist"
         required: false
@@ -33,7 +37,7 @@ env:
 permissions: {}
 
 concurrency:
-  group: bbrv3-kernel-build
+  group: ${{ inputs.verify_only && 'bbrv3-kernel-verify' || 'bbrv3-kernel-build' }}
   # 手动触发意味着「我要立刻重来」，掐掉正在跑的旧任务；定时触发则排队，
   # 不互相打断。单次构建实测约 80~100 分钟，被中途取消会白烧一个多小时，
   # 还可能让 Release 只剩单架构的包。
@@ -54,7 +58,7 @@ jobs:
       - name: 检查最新内核和已发布版本
         id: plan
         env:
-          INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          INPUT_FORCE_REBUILD: ${{ inputs.verify_only || inputs.force_rebuild }}
           INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
         run: |
           set -euo pipefail
@@ -130,6 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           commit_sha="$(bash ./scripts/kernel-source.sh resolve "$KERNEL_VERSION")"
+          [[ "$commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid upstream commit"; exit 1; }
           echo "Resolved v${KERNEL_VERSION} -> ${commit_sha}"
           echo "kernel_commit=${commit_sha}" >> "$GITHUB_OUTPUT"
 
@@ -175,7 +180,7 @@ jobs:
 
   cleanup:
     needs: preflight
-    if: needs.preflight.outputs.build_needed == 'true'
+    if: ${{ !inputs.verify_only && needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -194,7 +199,7 @@ jobs:
     # 不依赖 cleanup：清理历史属保洁动作，它失败不应让整天不出包。
     # 去掉该依赖后两者并行执行，cleanup 出错也不阻塞编译与发布。
     needs: [preflight]
-    if: ${{ always() && needs.preflight.outputs.build_needed == 'true' }}
+    if: ${{ needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.preflight.outputs.kernel_commit != '' }}
     permissions:
       contents: write
     # 实测编译 81~101 分钟，此处留约一倍余量：既避免正常构建被误杀，
@@ -403,14 +408,22 @@ jobs:
           ( cd ./kernel && sha256sum linux-*.deb > SHA256SUMS )
           cat ./kernel/SHA256SUMS
 
+      - name: 上传验证包
+        if: inputs.verify_only && env.BUILD_NEEDED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.arch }}-${{ env.KERNEL_VERSION }}
+          if-no-files-found: error
+          path: |
+            ./kernel/linux-*.deb
+            ./kernel/SHA256SUMS
+
       - name: 发布前复查是否已发布
-        if: env.BUILD_NEEDED == 'true'
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' }}
         run: |
           tag="${{ matrix.arch }}-${KERNEL_VERSION}${{ matrix.release_suffix }}"
           if [ "${FORCE_REBUILD:-false}" = "true" ]; then
             echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
-            mkdir -p ./publish-markers
-            touch "./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}"
             echo "FORCE_REBUILD is enabled; publishing this build regardless of existing release."
             if gh release view "$tag" >/dev/null 2>&1; then
               # 不在上传前删除旧包，避免上传失败或窗口期内 Release 残缺；
@@ -422,27 +435,18 @@ jobs:
             echo "$tag was published while this job was running; skipping upload and release."
           else
             echo "PUBLISH_NEEDED=true" >> "$GITHUB_ENV"
-            mkdir -p ./publish-markers
-            touch "./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}"
             echo "$tag still missing; publishing this build."
           fi
 
-      - name: 上传发布标记
-        if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: publish-${{ matrix.arch }}-${{ matrix.profile }}-${{ env.KERNEL_VERSION }}
-          path: ./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}
-
       - name: 上传 deb 包
-        if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true'
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: deb-${{ matrix.arch }}-${{ matrix.profile }}
           path: ./kernel/linux-*.deb
 
       - name: 发布到 GitHub Release
-        if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true'
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
         # 锁定完整提交 SHA，防止第三方可变标签引入供应链风险
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -458,7 +462,7 @@ jobs:
             ${{ env.PATCH_FUZZ_NOTE == '1' && '⚠️ 本次 BBRv3 补丁以 fuzz 方式应用，上下文与预期不符，请谨慎使用并尽快刷新 patches/ 中的补丁文件。' || '' }}
 
       - name: 清理 force_rebuild 遗留旧资产
-        if: env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' && env.FORCE_REBUILD_CLEANUP == 'true'
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' && env.FORCE_REBUILD_CLEANUP == 'true' }}
         run: |
           set -euo pipefail
           tag="${{ matrix.arch }}-${KERNEL_VERSION}${{ matrix.release_suffix }}"
@@ -475,9 +479,22 @@ jobs:
             fi
           done < <(gh release view "$tag" --json assets --jq '.assets[].name | select(startswith("linux-"))' 2>/dev/null || true)
 
+      - name: 记录已发布架构
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
+        run: |
+          mkdir -p ./publish-markers
+          touch "./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}"
+
+      - name: 上传发布标记
+        if: ${{ !inputs.verify_only && env.BUILD_NEEDED == 'true' && env.PUBLISH_NEEDED == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-${{ matrix.arch }}-${{ matrix.profile }}-${{ env.KERNEL_VERSION }}
+          path: ./publish-markers/${{ matrix.arch }}-${{ matrix.profile }}
+
   update-config-baseline:
     needs: [preflight, build]
-    if: ${{ always() && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' }}
+    if: ${{ !inputs.verify_only && needs.preflight.result == 'success' && needs.preflight.outputs.build_needed == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -546,7 +563,7 @@ jobs:
     # build 被 skip（当天没有新版本）时两个 result 都不是 failure，不会触发。
     # always() 是必需的：needs 里有失败任务时，不写 always() 本 job 会直接跳过。
     needs: [preflight, build]
-    if: ${{ always() && (needs.preflight.result == 'failure' || needs.build.result == 'failure') }}
+    if: ${{ always() && !inputs.verify_only && (needs.preflight.result == 'failure' || needs.build.result == 'failure') }}
     runs-on: ubuntu-latest
     permissions:
       # 失败时开 issue 提醒。没有这个权限，notify-failure 会以 403 结束，

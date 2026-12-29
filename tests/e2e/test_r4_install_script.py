@@ -481,24 +481,7 @@ def test_r4_t2_h3_container_secureboot_diskspace_and_rollback(install_script_pat
     }}
     assert_boot_disk_space "$TMP/work" >/dev/null && exit 10
 
-    # 4. safe_rollback_kernel_install refuses to purge running kernel or when no fallback exists
-    PURGE_LOG="$TMP/purge.log"
-    apt-get() {{ echo "APT:$*" >> "$PURGE_LOG"; }}
-    restore_bootloader_state() {{ :; }}
-    uname() {{ echo "7.3.10-bbrv3"; }}
-    dpkg() {{ echo "ii  linux-image-6.8.0-generic 6.8.0 amd64 Linux"; }}
-    safe_rollback_kernel_install "7.3.10-bbrv3" "linux-image-7.3.10-bbrv3" "linux-headers-7.3.10-bbrv3" >/dev/null
-    [[ ! -e "$PURGE_LOG" ]] || exit 11
-
-    # Different kernel but NO fallback -> refuse to purge
-    dpkg() {{ echo "ii  linux-image-7.3.11-bbrv3 7.3.11 amd64 Linux"; }}
-    safe_rollback_kernel_install "7.3.11-bbrv3" "linux-image-7.3.11-bbrv3" "linux-headers-7.3.11-bbrv3" >/dev/null
-    [[ ! -e "$PURGE_LOG" ]] || exit 12
-
-    # Different kernel WITH fallback -> safe purge executes
-    dpkg() {{ echo "ii  linux-image-6.8.0-generic 6.8.0 amd64 Linux"; }}
-    safe_rollback_kernel_install "7.3.11-bbrv3" "linux-image-7.3.11-bbrv3" "linux-headers-7.3.11-bbrv3" >/dev/null
-    grep -q 'APT:purge -y linux-image-7.3.11-bbrv3 linux-headers-7.3.11-bbrv3' "$PURGE_LOG" || exit 13
+    [[ ! -f "$BOOT_DIR/grub.cfg" ]] || exit 11
     """
     res = run_bash_cmd(snippet)
     assert res.returncode == 0, f"H3 regression failed (code {res.returncode}): {res.stderr}\n{res.stdout}"
@@ -620,30 +603,19 @@ def test_r4_t2_m4_m5_ipv6_dualstack_preserve_lo_and_uninstall_exit_code(install_
     ss() {{
         if [[ "${{1:-}}" == "-tlpn" ]]; then
             echo 'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=100,fd=3))'
-        elif [[ "$*" == *"2222"* ]]; then
+        elif [[ "$*" == *"established"* ]]; then
             echo '0 0 [2001:db8::5]:2222 [2001:db8::10]:54321'
         fi
     }}
     has_active_ipv6_ssh_session || exit 2
 
-    # 3. disable_ipv6 preserves loopback lo (only writes all & default)
-    ss() {{ return 0; }}
-    IPV6_SYSCTL_CONF="$TMP/ipv6.conf"
-    IPV6_BACKUP_STATE="$TMP/ipv6.backup"
-    sysctl_apply_verify() {{ return 0; }}
-    sysctl() {{ echo "0"; }}
-    disable_ipv6 || exit 3
-    grep -q '^net.ipv6.conf.all.disable_ipv6 = 1$' "$IPV6_SYSCTL_CONF" || exit 4
-    grep -q '^net.ipv6.conf.default.disable_ipv6 = 1$' "$IPV6_SYSCTL_CONF" || exit 5
-    ! grep -q 'conf.lo.disable_ipv6' "$IPV6_SYSCTL_CONF" || exit 6
-
+    # Interface values are exercised by the stateful IPv6 test below.
     # 4. uninstall_everything without --yes in non-interactive mode returns 1, and skips restore_ipv6 when no IPv6 files exist
     ASSUME_YES=0
     if uninstall_everything </dev/null >/dev/null 2>&1; then
         exit 7
     fi
 
-    rm -f "$IPV6_SYSCTL_CONF" "$IPV6_BACKUP_STATE"
     RESTORE_CALLED=0
     restore_ipv6() {{ RESTORE_CALLED=1; }}
     clear_network_tuning() {{ return 0; }}
@@ -672,25 +644,17 @@ def test_r4_t2_source_guard_cannot_bypass_root_when_executed_directly(install_sc
     assert res2.returncode == 0
 
 
-def test_r4_t2_syn_backlog_and_conntrack_helpers(install_script_content: str):
-    """Tier 2: Verify apply_safe_syn_backlog, apply_safe_conntrack, and emit_guarded_tune_lines handle active/inactive and no-downgrade."""
-    helpers = (
-        install_script_content.split("apply_safe_tcp_mem()")[1].split("load_qdisc_module()")[0]
-    )
-    func_block = "apply_safe_tcp_mem()" + helpers
-
+def test_r4_t2_syn_backlog_and_conntrack_helpers(install_script_path: Path):
+    func_block = f"BBR_SOURCE_ONLY=1 source '{to_posix_path(install_script_path)}'"
     test_snippet = f"""
     set -u
-    SUDO=""
+    {func_block}
     log_info() {{ :; }}
     log_warn() {{ :; }}
-    sysctl_apply_verify() {{
-        echo "APPLY:$1=$2" >> "$LOG_FILE"
-        return 0
-    }}
     modinfo() {{ return 1; }}
     lsmod() {{ return 0; }}
-    {func_block}
+    SUDO=""
+    sysctl_apply_verify() {{ echo "APPLY:$1=$2" >> "$LOG_FILE"; }}
 
     TMP_DIR=$(mktemp -d)
     LOG_FILE="$TMP_DIR/apply.log"
@@ -772,6 +736,336 @@ def test_r4_t2_syn_backlog_and_conntrack_helpers(install_script_content: str):
     """
     res = run_bash_cmd(test_snippet)
     assert res.returncode == 0, f"syn_backlog/conntrack helper test failed (code {res.returncode}): {res.stderr}"
+
+def run_installer_case(path, snippet):
+    result = run_bash_cmd(
+        "set -eu -o pipefail\nBBR_SOURCE_ONLY=1 source '" + to_posix_path(path) + "'\n"
+        + 'SUDO=""; cd "$BBR_TEST_ROOT"; export LC_ALL=C\n' + snippet, timeout=240
+    )
+    assert result.returncode == 0, f"{result.returncode}: {result.stdout}\n{result.stderr}"
+
+
+def test_r4_t2_ipv6_snapshot_and_ssh(install_script_path):
+    run_installer_case(install_script_path, r"""
+for dev in default lo eth0 eth0.7; do
+    mkdir -p "net/$dev"
+    echo 0 > "net/$dev/disable_ipv6"
+done
+echo 1 >net/eth0.7/disable_ipv6
+sysctl() {
+    local p="${2%%=*}"
+    p="${p#net/ipv6/conf/}"
+    [[ "$p" != all/* && "$p" != lo/* || "$1" == -n ]] || return 1
+    if [[ "$1" == -n ]]; then cat "net/$p"; else echo "${2#*=}" > "net/$p"; fi
+}
+ip() { :; }
+SSH_CONNECTION=""
+systemctl() { echo '[::]:2333 (Stream)'; }
+ss() {
+    if [[ "$*" == *established* ]]; then
+        echo '0 0 [2001:db8::1]:2333 [2001:db8::2]:123 users:(("sshd-session",pid=4,fd=3))'
+    fi
+}
+has_active_ipv6_ssh_session
+disable_ipv6 && exit 11
+[[ ! -f $IPV6_BACKUP_STATE ]]
+ss() { return 1; }
+disable_ipv6 && exit 12
+ss() { [[ "$*" != *established* ]] || echo '0 0 [::1]:2333 [::1]:32801'; }
+has_active_ipv6_ssh_session
+ss() { :; }
+disable_ipv6
+[[ $(cat net/eth0/disable_ipv6) == 1 && $(cat net/lo/disable_ipv6) == 0 ]]
+cp "$IPV6_BACKUP_STATE" before
+disable_ipv6
+cmp before "$IPV6_BACKUP_STATE"
+echo 'net.ipv6.conf.all.disable_ipv6=1' >> "$IPV6_BACKUP_STATE"
+restore_ipv6 && exit 13
+[[ -s "$IPV6_SYSCTL_CONF" && -s "$IPV6_BACKUP_STATE" ]]
+cp before "$IPV6_BACKUP_STATE"
+restore_ipv6
+[[ $(cat net/eth0/disable_ipv6) == 0 && $(cat net/eth0.7/disable_ipv6) == 1 ]]
+[[ ! -e $IPV6_BACKUP_STATE ]]
+""")
+
+
+def test_r4_t2_running_and_held_kernels(install_script_path):
+    run_installer_case(install_script_path, r"""
+assert_not_container_environment() { :; }
+ASSUME_YES=1
+dpkg() { printf '%s\n' 'ii linux-image-6.8-test 1 amd64' "$state linux-image-unsigned-7.4-bbrv3:amd64 1 amd64"; }
+uname() { echo "$running"; }
+dpkg-query() { printf '%s ' "$state"; }
+apt-get() { touch purge; }
+echo a >boot/vmlinuz-6.8-test; echo b >boot/initrd.img-6.8-test
+printf 'linux /boot/vmlinuz-6.8-test\ninitrd /boot/initrd.img-6.8-test\n' > boot/grub.cfg
+running=7.4-bbrv3; state=ii
+uninstall_bbrv3_kernel && exit 11
+running=6.8-test; state=hi
+uninstall_bbrv3_kernel && exit 12
+state=ii; : >boot/initrd.img-6.8-test
+uninstall_bbrv3_kernel && exit 13
+[[ ! -e purge ]]
+""")
+
+
+def test_r4_t2_repeat_and_reboot(install_script_path):
+    run_installer_case(install_script_path, r"""
+get_safe_memory_limits() {
+    MEM_TOTAL_MB=1024; TARGET_BACKLOG=10000; TARGET_SOCKET_BYTES=16777216
+    TARGET_SYN_BACKLOG=4096; TARGET_CONNTRACK_MAX=65536; MAX_SOCKET_BYTES=100000000
+    TCP_MEM_MIN=100; TCP_MEM_PRESSURE=200; TCP_MEM_MAX=400
+}
+warn_if_container_tuning() { :; }
+get_default_route_ifaces() { :; }
+is_container_vps() { return 1; }
+modinfo() { :; }
+lsmod() { echo 'sch_fq 0'; }
+modprobe() { :; }
+sysctl() {
+    case "$1" in
+      -n) if [[ -e "$2" ]]; then cat "$2"; else echo 128; fi ;;
+      -w) echo "${2#*=}" > "${2%%=*}" ;;
+      --system) : ;;
+    esac
+}
+for preset in ai_gateway ai_gateway apac smart_bandwidth; do
+    "apply_${preset}_tuning"
+    grep -qx 'net.core.somaxconn = 4096' "$SYSCTL_CONF"
+    grep -qx 'net.ipv4.tcp_max_syn_backlog = 4096' "$SYSCTL_CONF"
+    grep -qx 'net.netfilter.nf_conntrack_max = 65536' "$SYSCTL_CONF"
+done
+echo 8192 >net.core.somaxconn
+apply_apac_tuning
+grep -qx 'net.core.somaxconn = 4096' "$SYSCTL_CONF"
+[[ $(cat net.core.somaxconn) == 8192 ]]
+echo 'net.core.somaxconn = 8192' > "$LEGACY_SYSCTL_CONF"
+apply_apac_tuning
+! grep -q '^net.core.somaxconn =' "$SYSCTL_CONF" || exit 13
+grep -q '^net.core.somaxconn = 8192' "$LEGACY_SYSCTL_CONF"
+""")
+
+
+def test_r4_t2_grub_recovery_and_partial_purge(install_script_path):
+    run_installer_case(install_script_path, r"""
+uname() { echo 6.8-test; }
+dpkg() { echo 'ii linux-image-unsigned-6.8-test 1 amd64'; }
+dpkg-query() {
+    if [[ "$*" == *'${Package}'* ]]; then
+        echo 'linux-image-6.8-test 1 ii'
+        [[ ! -e broken_db ]]
+        return
+    fi
+    [[ ! -f removed ]] || return 1
+    echo ii
+}
+apt-get() {
+    if [[ "$*" == '-s purge '* ]]; then
+        echo 'Purg linux-image-7.4-bbrv3'
+        if [[ -e extra ]]; then echo 'Remv linux-image-6.8-test'; fi
+        return 0
+    fi
+    echo purge >>calls
+    [[ ! -e fail ]] || return 1
+    touch removed
+}
+update-grub() { echo update >>calls; echo bad >boot/grub.cfg; return 1; }
+echo image >boot/vmlinuz-6.8-test
+echo initrd >boot/initrd.img-6.8-test
+echo original >grub
+printf 'linux /vmlinuz-6.8-test\ninitrd /initrd.img-6.8-test\n' > boot/grub.cfg
+backup_bootloader_state
+cp boot/grub.cfg good
+echo modified >grub
+touch extra
+safe_rollback_kernel_install 7.4-bbrv3 linux-image-7.4-bbrv3
+[[ ! -f calls && $(cat grub) == original ]]
+rm extra
+touch fail
+safe_rollback_kernel_install 7.4-bbrv3 linux-image-7.4-bbrv3 && exit 14
+[[ $(cat calls) == purge && -f state/bootloader/grub.cfg ]]
+rm fail
+safe_rollback_kernel_install 7.4-bbrv3 linux-image-7.4-bbrv3
+cmp good boot/grub.cfg
+[[ $(tail -1 calls) == update ]]
+: >boot/initrd.img-6.8-test
+restore_bootloader_state 0 && exit 15
+echo ok >boot/initrd.img-6.8-test
+cp() { return 1; }
+backup_bootloader_state && exit 16
+cmp good state/bootloader/grub.cfg
+touch broken_db
+backup_bootloader_state && exit 18
+cmp good state/bootloader/grub.cfg
+atomic_write() { return 1; }
+restore_bootloader_state 0 && exit 17
+[[ -s state/bootloader/grub.cfg ]]
+""")
+
+
+def test_r4_t2_cleanup_preserves_siblings(install_script_path):
+    run_installer_case(install_script_path, r"""
+ASSUME_YES=1
+sysctl() { :; }
+touch state/user.txt state/ipv6 cache/data
+printf '#!/usr/bin/env bash\nQUICK_COMMAND_PATH=/test\nBBR_SCRIPT_VERSION="2.4.1"\nUPSTREAM_REPO="DongHua3/bbr-v3-pro"\n' >bin/bbr
+uninstall_everything && exit 11
+[[ -f state/ipv6 && -f bin/bbr ]]
+rm state/ipv6
+echo '# bbr-v3-pro notes' > "$OLD_SYSCTL_CONF"
+echo 'vm.swappiness = 5' >> "$OLD_SYSCTL_CONF"
+echo 'net.core.other = 1' > "$SYSCTL_CONF"
+uninstall_everything
+uninstall_everything
+[[ -f state/user.txt && -f cache/data && ! -e bin/bbr ]]
+grep -qx 'net.core.other = 1' "$SYSCTL_CONF"
+grep -qx 'vm.swappiness = 5' "$OLD_SYSCTL_CONF"
+printf '#!/bin/bash\nQUICK_COMMAND_PATH=/x\n' >bin/bbr
+uninstall_everything
+[[ -f bin/bbr ]]
+rm bin/bbr
+if ln -s "$PWD/state/user.txt" bin/bbr 2>/dev/null && [[ -L bin/bbr ]]; then
+    uninstall_everything && exit 12
+    [[ -f state/user.txt ]]
+fi
+:
+""")
+
+
+def test_r4_t2_menu_cancel_returns_to_main(install_script_path):
+    run_installer_case(install_script_path, r"""
+clear() { echo main >>screens; }
+get_network_metrics() { :; }
+with_write_lock() { "$@"; }
+uninstall_everything() { echo cancelled >>screens; return 2; }
+set +u
+printf '11\nx0\n' | show_menu
+[[ $(cat screens) == $'main\ncancelled\nmain' ]]
+""")
+
+
+def test_r4_t2_unavailable_conntrack_keeps_values(install_script_path):
+    run_installer_case(install_script_path, r"""
+sysctl() { return 1; }
+SKIP_TCP_MEM=1
+printf '%s\n' '# >>> tune' 'net.netfilter.nf_conntrack_max = 65536' \
+    'net.netfilter.nf_conntrack_udp_timeout = 30' '# <<< tune' > "$SYSCTL_CONF"
+apply_safe_conntrack
+emit_guarded_tune_lines >result
+grep -qx 'net.netfilter.nf_conntrack_max = 65536' result
+grep -qx 'net.netfilter.nf_conntrack_udp_timeout = 30' result
+echo 'custom' > "$MODULES_CONF"
+persist_qdisc_module fq && exit 11
+grep -qx 'custom' "$MODULES_CONF"
+""")
+
+
+def test_r4_t2_failed_tuning_restores_multiple_files(install_script_path):
+    run_installer_case(install_script_path, r"""
+echo 'net.core.default_qdisc = pfifo_fast' >sysctl.conf
+echo 'net.core.rmem_max = 4321' >sysctl.d/10.conf
+cp sysctl.conf original
+cp sysctl.d/10.conf original2
+touch "$SYSCTL_CONF"
+write_both() {
+    replace_sysctl_section qdisc <<< 'net.core.default_qdisc = fq'
+    replace_sysctl_section tune <<< 'net.core.rmem_max = 9000'
+    return 1
+}
+network_transaction write_both && exit 9
+cmp original sysctl.conf; cmp original2 sysctl.d/10.conf
+[[ ! -s "$SYSCTL_CONF" ]]
+for data in $'# >>> tune\n# <<< qdisc' $'# >>> tune\n# >>> qdisc\n# <<< qdisc\n# <<< tune' \
+    $'# >>> tune\na=1\na=2\n# <<< tune' $'# >>> tune\n# <<< tune\n# >>> tune\n# <<< tune'; do
+    echo "$data" > "$SYSCTL_CONF"
+    replace_sysctl_section tune <<< 'a=1' && exit 10
+    [[ $(cat "$SYSCTL_CONF") == "$data" ]]
+done
+""")
+
+
+def test_r4_t2_write_failure_and_external_change(install_script_path):
+    run_installer_case(install_script_path, r"""
+echo 128 >current
+sysctl() {
+    case "$1:$2" in
+        -n:net.core.somaxconn) cat current ;;
+        -w:net.core.somaxconn=*) echo "${2#*=}" >current ;;
+        -n:net.ipv4.tcp_max_syn_backlog) echo 128 ;;
+        *) return 1 ;;
+    esac
+}
+echo 'admin' > "$SYSCTL_CONF"
+failed_change() {
+    apply_safe_somaxconn || return 1
+    net_write "$SYSCTL_CONF" <<< 'updated' || return 1
+    echo 'admin edit' > "$SYSCTL_CONF"
+    apply_safe_syn_backlog
+}
+network_transaction failed_change && exit 11
+[[ $(cat current) == 128 && $(cat "$SYSCTL_CONF") == 'admin edit' ]]
+""")
+
+
+def test_r4_t2_inputs_modules_and_qdisc(install_script_path):
+    run_installer_case(install_script_path, r"""
+[[ $(decimal_value 080 1 1000000 cap) == 80 ]]
+[[ $(decimal_value 18446744073709551617 1 1000000 cap) == 1000000 ]]
+[[ $(decimal_value 00065535 1 65535) == 65535 ]]
+for bad in 0 65536 080ab '' -3; do decimal_value "$bad" 1 65535 && exit 11; done
+lsmod() { printf '%s\n' 'sch_fq_codel 12' 'esp4_offload 1'; }
+modprobe() { echo "$*" >> probed; }
+module_loaded esp4 && exit 12
+load_qdisc_module fq
+grep -qx sch_fq probed
+get_default_route_ifaces() { printf '%s\n' a b c d e; }
+tc() {
+    if [[ "$2" == replace ]]; then echo "$*" >>replaced; return 1; fi
+    [[ "$1" == qdisc ]] || return 0
+    case "$4" in
+        a) echo 'qdisc cake 1: root bandwidth 10Mbit';;
+        b) echo 'qdisc mq 0: root refcnt 2';;
+        c) echo 'qdisc htb 1: root refcnt 2';;
+        d) echo 'qdisc fq_codel 0: root refcnt 2';;
+        e) echo 'qdisc fq_codel 0: root refcnt 2 limit 24p target 2ms';;
+    esac
+}
+apply_qdisc_to_active_interfaces fq && exit 13
+[[ $(cat replaced) == 'qdisc replace dev d root fq' ]]
+""")
+
+
+def test_r4_t2_interrupted_apt_and_lock(install_script_path):
+    run_installer_case(install_script_path, r"""
+echo configured >sources/caddy.list
+apt-get() {
+    if [[ ! -f attempt ]]; then
+        echo 'Could not get lock /var/lib/apt/lists/lock'
+        touch attempt; return 1
+    fi
+    echo 'Caddy repository failure'; return 1
+}
+sleep() { :; }
+apt_refresh && exit 11
+[[ -e attempt && $(cat sources/caddy.list) == configured ]]
+apt-get() { echo 'Could not get lock'; return 1; }
+sleep() { SECONDS=$((SECONDS+61)); }
+apt_refresh && exit 13
+apt-get() { kill -TERM "$BASHPID"; }
+apt_refresh && exit 14
+[[ $(cat sources/caddy.list) == configured ]]
+if command -v flock >/dev/null; then
+    BBR_LOCK_TIMEOUT=0
+    exec 8>>"$BBR_LOCK_FILE"
+    flock 8
+    with_write_lock touch wrong && exit 12
+    [[ ! -e wrong ]]
+    flock -u 8
+    with_write_lock touch right
+    [[ -f right ]]
+fi
+:
+""")
 
 
 

@@ -7,9 +7,11 @@
 ## 在 GitHub Actions 构建
 
 1. Fork 仓库并启用 Actions。打开 **Actions → 构建带有BBRv3的内核 → Run workflow**。仓库策略需要允许工作流声明的发布与配置回写权限。
-2. 在 `kernel_version` 填入版本号，例如 `7.4.0`。留空时工作流从 kernel.org 获取当前稳定版。已有同版本发布包时默认跳过，确需重建才开启 `force_rebuild`。
+2. 在 `kernel_version` 填入版本号，例如 `7.4.0`。留空时工作流从 kernel.org 获取当前稳定版。手动运行默认勾选 `verify_only`。此模式即使同名标签已存在也会生成 `candidate-架构-版本` 验证包，跳过历史清理、外部通知、Release 和配置回写。
 3. 检查 `preflight` 解析出的标签、提交 SHA 和补丁系列。工作流在 x86_64 与 ARM64 运行器上分别执行配置检查、`tcp_bbr.o` 预编译、完整编译与打包。
-4. 两个架构独立发布。分别核对两个标签下的镜像、头文件、配置文件和 `SHA256SUMS`。已有完整发布包时，后续定时任务可能只完成预检，显示成功并不表示发生过新编译。
+4. 正式发布时取消勾选 `verify_only`。定时任务按正式流程执行。已有标签默认跳过，确需覆盖时才开启 `force_rebuild`。两个架构独立发布。分别核对两个标签下的镜像、头文件、配置文件和 `SHA256SUMS`。已有完整发布包时，后续定时任务可能只完成预检，显示成功并不表示发生过新编译。
+
+预检失败、取消、无需构建或缺少内核 SHA 时，构建不会启动。历史清理独立运行。只有正式构建整体成功，且对应架构同时存在发布成功标记和生成配置时，才会更新该架构基线。
 
 [第 154 次构建](https://github.com/DongHua3/bbr-v3-pro/actions/runs/51801630151) 对应 [x86_64-7.4.0](https://github.com/DongHua3/bbr-v3-pro/releases/tag/x86_64-7.4.0) 和 [arm64-7.4.0](https://github.com/DongHua3/bbr-v3-pro/releases/tag/arm64-7.4.0)。构建成功只验证到打包发布阶段，部署前仍要检查实际主机的引导和驱动。
 

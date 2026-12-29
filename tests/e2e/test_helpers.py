@@ -110,6 +110,13 @@ def _prepare_bash_env(bash_path: str, env: Optional[Dict[str, str]] = None) -> D
 
 def to_posix_path(p: Path | str) -> str:
     """Convert path to forward-slash format compatible with bash on Windows/Linux."""
+    # MSYS mounts %TEMP% as /tmp. Avoid mixing that alias with drive letters
+    # when checking canonical paths or creating subdirectories under a sandbox.
+    if os.name == "nt" and os.environ.get("TEMP"):
+        try:
+            return (Path("/tmp") / Path(p).relative_to(os.environ["TEMP"])).as_posix()
+        except ValueError:
+            pass
     return str(p).replace("\\", "/")
 
 

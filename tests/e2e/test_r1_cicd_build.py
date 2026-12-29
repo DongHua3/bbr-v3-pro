@@ -294,3 +294,39 @@ def test_r1_t4_workflow_matrix_consistency(build_workflow_yaml: dict):
         ("arm64", "standard"),
     }
     assert combos == expected, f"Matrix must contain all 2 arch/profile combinations, got: {combos}"
+
+
+def test_r1_t2_verify_only_has_no_release_side_effects(build_workflow_yaml, repo_root):
+    workflow = build_workflow_yaml
+    trigger = workflow.get("on", workflow.get(True))
+    assert trigger["workflow_dispatch"]["inputs"]["verify_only"]["default"] is True
+    jobs = workflow["jobs"]
+    for job in ["notify-failure", "update-config-baseline", "cleanup"]:
+        assert "!inputs.verify_only" in jobs[job]["if"]
+    steps = jobs["build"]["steps"]
+    publish = next(i for i, s in enumerate(steps) if "action-gh-release" in s.get("uses", ""))
+    marker = next(i for i, s in enumerate(steps) if "touch " in s.get("run", "") and "publish-markers" in s["run"])
+    assert marker > publish
+    for s in steps:
+        if "PUBLISH_NEEDED" in str(s) or "action-gh-release" in s.get("uses", ""):
+            assert "!inputs.verify_only" in s["if"]
+    lint = load_yaml_file(repo_root / ".github/workflows/lint.yml")
+    assert lint["permissions"] == {"contents": "read"}
+
+
+@pytest.mark.parametrize("result,needed,commit,run", [
+    ("failure", "true", "a"*40, False), ("cancelled", "true", "a"*40, False),
+    ("success", "false", "", False), ("success", "true", "", False),
+    ("success", "true", "a"*40, True),
+])
+def test_r1_t2_preflight_truth_table(build_workflow_yaml, result, needed, commit, run):
+    fields = {"result": result, "outputs.build_needed": needed, "outputs.kernel_commit": commit}
+    expr = build_workflow_yaml["jobs"]["build"]["if"].strip()
+    clauses = expr.removeprefix("$"+"{{").removesuffix("}}").split("&&")
+    values = []
+    for clause in clauses:
+        match = re.fullmatch(r"needs\.preflight\.([\w.]+)\s*(==|!=)\s*'([^']*)'", clause.strip())
+        assert match, clause
+        key, op, value = match.groups()
+        values.append((fields[key] == value) == (op == "=="))
+    assert all(values) is run

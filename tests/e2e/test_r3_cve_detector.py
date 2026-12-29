@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest.mock import patch
 import pytest
 
-from tests.e2e.test_helpers import get_repo_root, run_bash_cmd, to_posix_path
+from tests.e2e.test_helpers import get_repo_root
 
 
 @pytest.fixture(scope="module")
@@ -243,7 +243,8 @@ def test_r3_t3_esp6_or_rxrpc_loaded_alone_triggers_dirtyfrag_high_risk(detector_
 
 def test_r3_t4_simulated_vulnerable_legacy_kernel_run(detector_path: Path):
     """Tier 4: Run detector end-to-end as CLI subprocess with python executable."""
-    res = run_bash_cmd(f"python '{to_posix_path(detector_path)}'")
+    res = subprocess.run([sys.executable, str(detector_path)], capture_output=True,
+                         text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=30)
     assert res.returncode == 0, f"Detector script failed to run: {res.stderr}"
     assert "CVE-2026-31431" in res.stdout, "Output missing CVE-2026-31431 section"
     assert "Dirty Frag" in res.stdout, "Output missing Dirty Frag section"
