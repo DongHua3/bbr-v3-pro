@@ -18,7 +18,7 @@
 
 ## 快速开始
 
-适用于 **Debian 12+ / Ubuntu 22.04+** 的 **x86_64** 和 **ARM64** 主机。以下命令在 VPS 上执行，已用 root 登录时可省略 `sudo`。
+本项目仅面向运行 **Debian 12+ / Ubuntu 22.04+** 的 Linux VPS，支持 **x86_64** 和 **ARM64**。换核要求 VPS 能独立引导内核。已用 root 登录时可省略 `sudo`。
 
 ```bash
 base=https://raw.githubusercontent.com
@@ -75,7 +75,7 @@ sudo bbr hy2 --apply --dry-run
 > [!IMPORTANT]
 > 换核前请保留可启动的发行版内核，并确认能使用云控制台。OpenVZ / LXC 等共享宿主内核的容器无法自行换核。项目内核未签名，安装器检测到 Secure Boot 已启用时默认停止。使用 IPsec、AFS 或第三方 DKMS 模块的主机，请先核对[驱动与引导限制](./docs/operations.md#换核前检查)。
 
-如果有依赖 DKMS 的网卡、存储或其他驱动，请先看[外部模块兼容性](./docs/build.md#外部模块兼容性)。内核能启动，第三方模块仍可能因 GCC 或 glibc 版本差异而编译失败。
+**依赖 DKMS 的 VPS 请先查看[兼容性实测](./docs/build.md#外部模块兼容性)。** 本地 7.4.0 候选包在 Debian 12 和 Ubuntu 22.04 上可以启动，但系统自带的 GCC 和 glibc 无法完成外部模块构建。网卡或磁盘依赖此类模块时，请保留发行版内核。
 
 菜单 **2** 按架构选择同一版本的内核镜像与头文件包，核对 SHA-256 和 deb 元数据。使用私有仓库前请阅读[认证和来源验证](./docs/build.md#从自己的仓库安装)。也可以用下面的命令安装，将重启留到维护窗口。
 

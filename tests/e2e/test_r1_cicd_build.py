@@ -299,6 +299,9 @@ def test_r1_t2_verify_only_has_no_release_side_effects(build_workflow_yaml, repo
     assert "needs.publish.result == 'success'" in jobs["update-config-baseline"]["if"]
     assert "needs.validate.outputs.eligible == 'true'" in jobs["publish"]["if"]
     assert "!inputs.verify_only" in jobs["publish"]["if"]
+    # CONFIG_BUILTIN_MODULE_RANGES uses gawk when linking the ARM64 kernel.
+    dependencies = next(s["run"] for s in jobs["build"]["steps"] if "apt-get install" in s.get("run", ""))
+    assert {"gawk", "dkms"} <= set(dependencies.split())
     steps = jobs["publish"]["steps"]
     publish = next(i for i, s in enumerate(steps) if "action-gh-release" in s.get("uses", ""))
     marker = next(i for i, s in enumerate(steps) if "mkdir publish-markers" in s.get("run", ""))

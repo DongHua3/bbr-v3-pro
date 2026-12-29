@@ -227,7 +227,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git build-essential \
+            git build-essential gawk \
             libncurses-dev libssl-dev libelf-dev \
             bison bc flex rsync debhelper \
             dpkg-dev fakeroot kmod cpio dwarves \

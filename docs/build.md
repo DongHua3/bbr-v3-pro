@@ -37,6 +37,19 @@ sudo --preserve-env=GITHUB_TOKEN env BBR_REPO=OWNER/REPO bbr --install-kernel=7.
 
 ## 外部模块兼容性
 
+这组结果来自本地 `7.4.0-242` 候选包。两种架构都使用 Ubuntu 24.04 构建工具链，ARM64 采用交叉编译。每个环境的结果按**启动和双栈网络 / headers 工具 / 外部模块 / DKMS** 排列。
+
+| VPS 用户空间 | GCC / glibc | x86_64 | ARM64 |
+| --- | --- | --- | --- |
+| Debian 12 | 12.2 / 2.36 | 通过 / 失败 / 失败 / 失败 | 通过 / 失败 / 失败 / 失败 |
+| Debian 13 | 14.2 / 2.41 | 全部通过 | 全部通过 |
+| Ubuntu 22.04 | 11.4 / 2.35 | 通过 / 失败 / 失败 / 失败 | 通过 / 失败 / 失败 / 失败 |
+| Ubuntu 24.04 | 13.3 / 2.39 | 全部通过 | 全部通过 |
+
+在 Debian 12 和 Ubuntu 22.04 上，`modpost` 等工具要求 `GLIBC_2.38`，系统 GCC 也无法识别 `-fstrict-flex-arrays=3`。**如果 VPS 的网卡或磁盘依赖 DKMS 驱动，请在这两种系统上保留发行版内核。** 单独升级 GCC 不能解决 glibc 缺失。依赖树内驱动的主机仍应核实对应云平台的引导和恢复方式。
+
+本次在 QEMU 中直接启动候选内核两次，测试了 VirtIO 系统盘、VirtIO 网卡、IPv4 和 IPv6 的 TCP BBR 及 nftables UDP 转发。未覆盖云厂商的固件、GRUB、专用驱动与 Secure Boot。不同构建批次需重新验证。
+
 系统版本满足安装条件时，仍需分别验证启动、headers 自带工具、外部模块和 DKMS。下面的本地检查在目标架构的隔离测试机中运行。先把一份通过校验的 headers 包放入空目录，替换以下版本或路径以匹配实际文件。
 
 ```bash
@@ -59,7 +72,7 @@ sudo --preserve-env=GITHUB_TOKEN env BBR_REPO=OWNER/REPO bbr --install-kernel=7.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git build-essential libncurses-dev libssl-dev libelf-dev \
+sudo apt-get install -y git build-essential gawk libncurses-dev libssl-dev libelf-dev \
   bison bc flex rsync debhelper dpkg-dev fakeroot kmod cpio dwarves \
   libdw-dev lz4 zstd xz-utils curl jq dkms
 ```
